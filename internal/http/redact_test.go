@@ -69,7 +69,7 @@ func TestRequestLoggerRedactsCredentials(t *testing.T) {
 
 // A credential of an Authorization header quoted in text is blanked out:
 // a stream pass ("Stream"), a bearer and a cast session, as a header line,
-// a Go map and JSON print it; other text with those words is left alone.
+// a Go map and JSON print it; other text with those words is left alone. (#8)
 func TestRedactURLBlanksAQuotedAuthorization(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"Authorization: Stream dXNlcnwx.c2ln", "Authorization: Stream REDACTED"},

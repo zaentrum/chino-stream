@@ -116,7 +116,7 @@ func TestReadyzWithTheLiveWorker(t *testing.T) {
 
 // The request log holds no pass that came in the Authorization header: the
 // line names no header, and a copy of the pass in the query is blanked out
-// as before.
+// as before. (#8)
 func TestRouterRequestLogHoldsNoHeaderPass(t *testing.T) {
 	rd, wr, err := os.Pipe()
 	if err != nil {

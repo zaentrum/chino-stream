@@ -256,7 +256,7 @@ func ask(h http.Handler, method, path, query, pass string, with func(*http.Reque
 // marked pass and answers an unmarked one as before; a route that takes no
 // credential answers the same with any pass or none. In ?stream= and in the
 // header alike. A route added to the router without a class fails here, and
-// so does a class for a route the router no longer has.
+// so does a class for a route the router no longer has. (#8)
 func TestEveryRouteIsHeldToItsTitle(t *testing.T) {
 	h, _ := heldRouter(t)
 	routes := routesOf(t, h)
@@ -375,7 +375,7 @@ func holds(s, p string) bool {
 // as well (?stream=, spelt %73tream, ?token=): the handlers get the request
 // without it, so no playlist copies it into its URIs. The playlists still
 // carry the rest of the query. With the pass in ?stream= the playlists carry
-// it as before.
+// it as before. (#8)
 func TestAHeaderPassIsInNoAnswer(t *testing.T) {
 	h, katalog := heldRouter(t)
 	header := carriers[1].with
@@ -434,7 +434,7 @@ func TestAHeaderPassIsInNoAnswer(t *testing.T) {
 // ?stream= is served to a request with its pass in the header without that
 // pass, and one warmed by the header is served to ?stream= with the query's
 // own pass, whichever comes first, a marked pass's and an unmarked one's
-// alike.
+// alike. (#8)
 func TestAHeaderPassAndAQueryPassShareNoPlaylist(t *testing.T) {
 	const query = "caps=avc,hvc,aac,eac3&q=medium"
 	for _, first := range []int{0, 1} {
@@ -469,7 +469,7 @@ func TestAHeaderPassAndAQueryPassShareNoPlaylist(t *testing.T) {
 // the scheme in any case; a forged, an expired or an empty one is a 401, as
 // is a valid ?stream= beside a header pass that does not verify (the header
 // is the request's credential); a header pass that verifies is taken over a
-// forged ?stream=. The bearer schemes are as before.
+// forged ?stream=. The bearer schemes are as before. (#8)
 func TestAPassInTheHeaderPlays(t *testing.T) {
 	h, _ := heldRouter(t)
 	good, expired := pass(t, "user-1"), userToken(t, "user-1", time.Now().Add(-time.Minute))
@@ -505,7 +505,7 @@ func TestAPassInTheHeaderPlays(t *testing.T) {
 
 // A route the table does not name refuses a marked pass, also one under
 // {itemId} and for its own title, until it is classified; an unmarked pass
-// it answers as ever.
+// it answers as ever. (#8)
 func TestAnUnclassifiedRouteRefusesAMarkedPass(t *testing.T) {
 	v, err := auth.New(context.Background(), oidcIssuer(t), "chino-web", true)
 	if err != nil {

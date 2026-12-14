@@ -13,7 +13,7 @@ const title = "5ab5ab00-0000-4000-8000-000000000001"
 // A pass's item mark is read from its user part as chino-api writes its
 // marks: the piece after a ";" named item, wherever it stands among the
 // others. Without one the pass is held to no title; with two, or one with
-// no value, it is held to none at all.
+// no value, it is held to none at all. (#8)
 func TestVerifyPassReadsTheItemMark(t *testing.T) {
 	cases := []struct {
 		user, item string
@@ -46,7 +46,7 @@ func TestVerifyPassReadsTheItemMark(t *testing.T) {
 }
 
 // A marked pass serves its own title alone, byte for byte; an unmarked one
-// any; one held to none, none.
+// any; one held to none, none. (#8)
 func TestMayServeComparesTheWholeId(t *testing.T) {
 	held := Pass{Item: title, Held: true}
 	for id, want := range map[string]bool{
@@ -69,7 +69,7 @@ func TestMayServeComparesTheWholeId(t *testing.T) {
 // ?stream=, puts it in the request's context, and hands the handlers a
 // request without the header and without a stream or a token parameter,
 // the rest of the query spelt as it came. A pass in ?stream= leaves the
-// request as it came.
+// request as it came. (#8)
 func TestMiddlewareTakesThePassFromTheHeader(t *testing.T) {
 	v := (&Verifier{enabled: true}).WithStreamSigner(signer(t))
 	var got *http.Request
