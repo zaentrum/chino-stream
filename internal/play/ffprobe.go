@@ -285,13 +285,6 @@ func (p Probe) PrimaryAudioChannels() int {
 	return p.AudioTracks[0].Channels
 }
 
-// NeedTranscode is true when at least one stream is in a codec the browser
-// won't decode under DefaultCaps. Kept for legacy callers; pipeline
-// dispatch should use DecideWith(caps) instead.
-func (p Probe) NeedTranscode() bool {
-	return !browserVideoOK[p.VideoCodec] || !browserAudioOK[p.AudioCodec]
-}
-
 // containerNeedsRepackaging is true when the source format isn't
 // fragmented-MP4-friendly and must be repackaged before MSE will
 // accept it. Pure container check — codec compatibility is handled
@@ -302,22 +295,6 @@ func (p Probe) containerNeedsRepackaging() bool {
 		strings.EqualFold(p.Container, "avi")
 }
 
-// NeedRemux preserved for callers that still want the "does this
-// need ANY pipeline work" answer using DefaultCaps. New code should
-// use DecideWith(caps) which considers client capabilities.
-func (p Probe) NeedRemux() bool {
-	if p.NeedTranscode() {
-		return false
-	}
-	return p.containerNeedsRepackaging()
-}
-
-// Decide returns the dispatch mode using DefaultCaps. Use
-// DecideWith(caps) when client capabilities are available.
-func (p Probe) Decide() (mode, reason string) {
-	return p.DecideWith(DefaultCaps)
-}
-
 // DecideWith returns the dispatch mode tailored to a specific
 // client's capabilities. Three modes, ordered by cost:
 //
@@ -326,8 +303,7 @@ func (p Probe) Decide() (mode, reason string) {
 //	"remux"       — video client-OK but audio or container isn't.
 //	                The HLS fallback runs the transcode ladder, so
 //	                video is re-encoded as well as the audio (see the
-//	                note in hls.go::Master); only the progressive
-//	                /api/play stream copies the video.
+//	                note in hls.go::Master).
 //	"transcode"   — video codec not client-OK (HEVC on most desktop
 //	                Chromes, or anything exotic). libx264/NVENC +
 //	                audio re-encode at the requested quality rung.

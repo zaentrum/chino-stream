@@ -29,8 +29,7 @@ import (
 //     (remuxaudio.go, remuxcopy.go).
 //   - An original's embedded subtitle is a worker job; a package's subtitle
 //     is shifted in Go (webvtt.go).
-//   - The progressive transcode answers 404; its byte ranges of the original
-//     stay. The header probe (ffprobe) stays.
+//   - The header probe (ffprobe) stays.
 //
 // LIVE_WORKER_MODE turns it on, one instance at a time:
 //

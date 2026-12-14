@@ -156,8 +156,13 @@ func heldToItsTitle(root *chi.Mux) func(http.Handler) http.Handler {
 			}
 			switch routeClasses[r.Method+" "+rctx.RoutePattern()] {
 			case titleRoute:
-				// The id the handlers serve: the request's own route
-				// parameter, which chi has resolved where this runs.
+				// Both ids must name the title: the request's own route
+				// parameter, the one the handlers serve, and the one of
+				// the route this table classified (rctx). They are the
+				// same for every request the router routes; they differ
+				// only if a route context reaches here that is not the
+				// path's, and then the request is refused, whichever is
+				// the other title (TestTheGateHoldsBothIdsOfTheTitle).
 				if !p.MayServe(chi.URLParam(r, "itemId")) || !p.MayServe(rctx.URLParam("itemId")) {
 					http.Error(w, play.OtherTitle, http.StatusForbidden)
 					return

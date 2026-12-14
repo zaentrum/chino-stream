@@ -11,7 +11,7 @@ import (
 )
 
 // AAC encoding for the on-the-fly pipelines: the window transcoder's audio
-// renditions and the legacy progressive /api/play stream.
+// renditions.
 //
 // Which AAC encoder an ffmpeg build carries is not a given. libfdk_aac only
 // exists in --enable-nonfree builds, which may not be redistributed: the

@@ -51,8 +51,7 @@ Dockerfile
 |--------|----------------------------------------------|-------------------------------------|
 | GET    | `/healthz`                                   | liveness                            |
 | GET    | `/readyz`                                    | readiness: 503 while ffmpeg has no AAC encoder (not with `LIVE_WORKER_MODE` on) |
-| GET    | `/metrics`                                   | Prometheus metrics                  |
-| GET    | `/api/play/{itemId}`                         | playback (packaged or transcoded)   |
+| GET    | `/metrics`                                   | the service's metrics, no credential: for what runs beside it, never published |
 | GET    | `/api/play/{itemId}/info`                    | playback info / capabilities        |
 | GET    | `/api/play/packaged-ids`                     | which items are already packaged    |
 | GET    | `/api/play/zap-feed`                         | zap discovery feed                  |
@@ -66,6 +65,7 @@ Dockerfile
 | GET    | `/api/play/{itemId}/{vN\|aN}/init.mp4`, `seg-{n}.m4s` | its init and media segments |
 | GET    | `/api/play/{itemId}/{vN}/iframes.m3u8`       | I-frame playlist of a video rung    |
 | GET    | `/api/play/{itemId}/{sN}/playlist.m3u8`, `seg-{n}.vtt` | packaged WebVTT rendition |
+| GET    | `/api/play/{itemId}/trickplay/thumbnails.vtt`, `sprite-{n}.jpg` | packaged scrub-preview thumbnails |
 | GET    | `/api/play/{itemId}/{high\|medium\|low}/…`, `copy/…`, `audio/{n}/…` | on-the-fly HLS |
 | GET    | `/api/play/{itemId}/video/…`, `audiocopy{n}/…`, `surround{n}/…` | an original's stream copy ([below](#what-an-original-plays-as)) |
 | GET    | `/api/play/{itemId}/extras/{extraId}/master.m3u8` | an extra's HLS master ([below](#extras)) |
@@ -133,9 +133,10 @@ query's `stream` and `token` parameters (by their names as the query decodes
 them), the rest of the query as it came. So no answer holds a pass that came
 in the header: not the URIs of a playlist (packaged, on the fly, an extra's),
 not `/info`, no header of an answer, and no request to katalog-api. A
-playlist cached for a pass in `?stream=` is kept by a key that holds the
-parameter, so a request with its pass in the header is never served a body
-with another's pass, and the other way round. A pass in `?stream=` works as
+playlist cached for a pass in `?stream=` is kept by a key that marks where
+`?stream=` stood (the mark, not the pass); a request with its pass in the
+header has no `stream` parameter, so it never shares an entry with one that
+has its pass in the query, and is never served a body with another's pass. A pass in `?stream=` works as
 before, and the playlists carry it on.
 
 **The item mark.** `;item=<item id>` holds a pass to one title. With it,
@@ -171,10 +172,19 @@ user part: <sender's id>;cast=<session id>;item=<item id><the sender's marks>
 
 the item mark right after `;cast=` and before the marks of the sender's
 rights, whose cap stays last, and nothing in `?stream=`. Then the session's
-pass opens its title alone, and is in no answer it gets. Until chino-api
-sends both, a `;cast=` pass without an item mark, or in `?stream=`, is
-answered as any pass; the last step, once chino-api sends both, is that this
-service refuses a `;cast=` pass that carries no item mark.
+pass opens its title alone, and is in no answer it gets. chino-api's main
+branch sends both; a chino-api from before does not, so a `;cast=` pass
+without an item mark, or in `?stream=`, is still answered as any pass. The
+last step, once a release of chino-api sends both, is that this service
+refuses a `;cast=` pass that carries no item mark.
+
+**Which rolls first.** A change to how the two services carry a pass rolls
+this service first, then chino-api. Rolled the other way, chino-api sends a
+cast session's pass in the header to a chino-stream that does not read it
+there: each media request of the session is refused upstream (401), and the
+TV is answered 502 until this service has rolled. This service still reads a
+pass in `?stream=` as before, so a chino-api from before keeps working
+beside a newer chino-stream.
 
 ## Where a title plays from
 
@@ -219,8 +229,7 @@ and with a 5.1 group (`aud-surround`) of the same members, each played by
 its companion where it has one, as rule 4 has it; `/info` lists the stereo
 tracks, each with `surround` where a companion plays it. Nothing of a package
 goes through ffmpeg's stream copy (`/copy/` is 404); `/info` describes the
-transcode; the progressive `/api/play/{id}` answers 404 "progressive
-playback needs the original"; an embedded subtitle is the package's
+transcode; an embedded subtitle is the package's
 WebVTT of that stream. A title whose package katalog-api names but the
 storage does not have complete, and without an original, answers 404 "not
 playable: the original was retired and its package is missing".
@@ -483,9 +492,7 @@ The live pipeline of a session:
 - **Embedded subtitles**: an original's are the worker's (`POST
   /v1/subtitle`; a bitmap stream is 502, as before); a package's WebVTT is
   shifted in Go.
-- The progressive `/api/play/{id}` transcode answers 404 "progressive
-  transcoding moved to HLS"; its byte ranges of the original stay. ffprobe's
-  header probe stays.
+- ffprobe's header probe stays.
 
 A session keeps its pipeline: the on-the-fly master of a session sent to the
 live pipeline writes `lw=1` into its URIs, as it writes `v=`, so a flip of

@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"log"
-	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,27 +24,20 @@ import (
 
 	"github.com/zaentrum/chino-stream/internal/auth"
 	"github.com/zaentrum/chino-stream/internal/catalog"
-	"github.com/zaentrum/chino-stream/internal/metrics"
 )
-
-const passthroughBuf = 64 * 1024
 
 type Handler struct {
 	Catalog *catalog.Client
 	// Packages says where an item's package is (resolve.go); nil: none is.
-	Packages        *Resolver
-	MediaRoot       string
-	FFmpegBin       string
-	FFprobeBin      string
-	TranscodePreset string
+	Packages   *Resolver
+	MediaRoot  string
+	FFmpegBin  string
+	FFprobeBin string
 	// UseNVENC is reflected in /play/info so the player's Playback info
 	// dialog can show the user whether their transcode is happening on
 	// GPU (h264_nvenc) or CPU (libx264) — HLS's, which plays the session,
 	// when it is set. Set from the same env var as HLSHandler.UseNVENC.
 	UseNVENC bool
-	// AACEncoder is the ffmpeg AAC encoder the progressive pipeline uses,
-	// as DetectAACEncoder found it ("" = the native aac encoder).
-	AACEncoder string
 	// CacheDir is the on-disk root for subtitle .vtt extracts. Shared
 	// with HLSHandler.CacheDir so existing sweeper / disk budget logic
 	// covers subtitle output too. Empty disables the disk cache and
@@ -53,9 +45,8 @@ type Handler struct {
 	CacheDir string
 
 	// Live is the live worker (liveworker.go); nil without LIVE_WORKER_URL.
-	// With LIVE_WORKER_MODE on, nothing here encodes: the progressive
-	// transcode answers 404, an original's embedded subtitle is the worker's
-	// and a package's is shifted in Go.
+	// With LIVE_WORKER_MODE on, nothing here encodes: an original's
+	// embedded subtitle is the worker's and a package's is shifted in Go.
 	Live *LiveWorker
 
 	// HLS is the on-the-fly pipeline /play/info describes (its plan, its
@@ -95,113 +86,6 @@ func heldElsewhere(w http.ResponseWriter, r *http.Request, itemID string) bool {
 	}
 	http.Error(w, OtherTitle, http.StatusForbidden)
 	return true
-}
-
-// Play dispatches a play request: looks up the file, probes its codecs,
-// and either streams it directly (with byte-range support) or pipes it
-// through ffmpeg. Range requests are honored ONLY in passthrough mode —
-// transcoded streams are forward-only because seeking in the source
-// requires restarting ffmpeg with an `-ss` offset (left for a later pass).
-func (h *Handler) Play(w http.ResponseWriter, r *http.Request) {
-	itemID := chi.URLParam(r, "itemId")
-	if itemID == "" {
-		http.Error(w, "missing itemId", http.StatusBadRequest)
-		return
-	}
-
-	path, err := h.Catalog.PrimaryAssetPath(r.Context(), itemID, bearerFrom(r))
-	if err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			if h.noOriginal(w, r, itemID, nil) {
-				return
-			}
-			http.Error(w, "no playback asset for item", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "db: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	// Defense in depth: refuse paths that escape the configured media root.
-	clean := filepath.Clean(path)
-	if h.MediaRoot != "" && !strings.HasPrefix(clean, filepath.Clean(h.MediaRoot)+string(os.PathSeparator)) {
-		log.Printf("play: refusing out-of-root path %q (root=%q)", clean, h.MediaRoot)
-		// A server-side misconfiguration, not a client error: the asset is
-		// registered at a path the stream service was not told to serve from.
-		// Returning 403 made it read as a permissions problem and sent people
-		// looking in entirely the wrong place.
-		http.Error(w, "this file is stored outside the configured media root — "+
-			"check MEDIA_ROOT on chino-stream", http.StatusInternalServerError)
-		return
-	}
-	if _, err := os.Stat(clean); err != nil {
-		if h.noOriginal(w, r, itemID, nil) {
-			return
-		}
-		http.Error(w, "file missing on filesystem", http.StatusNotFound)
-		return
-	}
-
-	probeStart := time.Now()
-	probe, err := RunFFprobe(r.Context(), h.FFprobeBin, clean)
-	metrics.FFprobeDuration.Observe(time.Since(probeStart).Seconds())
-	if err != nil {
-		log.Printf("play: ffprobe failed for %s: %v — falling back to passthrough", clean, err)
-		metrics.PlayRequests.WithLabelValues("passthrough_fallback").Inc()
-		h.passthrough(w, r, clean)
-		return
-	}
-	log.Printf("play %s: video=%s audio=%s container=%s %dx%d",
-		itemID, probe.VideoCodec, probe.AudioCodec, probe.Container, probe.Width, probe.Height)
-
-	mode, _ := probe.Decide()
-	// `?t=<sec>` (resume position) and `?force_transcode=1` (client-
-	// initiated stall recovery on an unstable connection) both force a
-	// transcode pipeline even when the codecs would otherwise allow
-	// passthrough or remux. Passthrough can't seek by wall-clock time
-	// (it serves bytes from offset 0 and relies on HTTP Range from the
-	// browser), so once the client asks to resume at second N or
-	// explicitly requests a transcoded fallback we must build the
-	// ffmpeg pipeline; otherwise the user restarts from the file's
-	// beginning every time the network hiccups.
-	startSec := 0
-	if v := r.URL.Query().Get("t"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			startSec = n
-		}
-	}
-	if startSec > 0 || r.URL.Query().Get("force_transcode") == "1" {
-		mode = "transcode"
-	}
-	// With LIVE_WORKER_MODE on nothing is encoded here, and the progressive
-	// transcode — one long response at real time — cannot be cut into the
-	// worker's segment jobs; no client asks for it (they play the HLS
-	// master). The original's byte ranges stay.
-	if h.Live.On() && (mode == "transcode" || mode == "remux") {
-		http.Error(w, errProgressiveMoved.Error(), http.StatusNotFound)
-		return
-	}
-	w.Header().Set("X-Stream-Mode", mode)
-	metrics.PlayRequests.WithLabelValues(mode).Inc()
-	switch mode {
-	case "transcode", "remux":
-		// q controls the rung of the quality ladder for transcode mode;
-		// remux ignores it (stream-copy at source bitrate either way).
-		// audio selects an alternate audio stream (per-kind index) — used
-		// by the player's language switcher.
-		q := ResolveQuality(r.URL.Query().Get("q"))
-		audioIdx := 0
-		if v := r.URL.Query().Get("audio"); v != "" {
-			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n < len(probe.AudioTracks) {
-				audioIdx = n
-			}
-		}
-		w.Header().Set("X-Stream-Quality", q.Name)
-		w.Header().Set("X-Stream-Start", strconv.Itoa(startSec))
-		w.Header().Set("X-Stream-Audio", strconv.Itoa(audioIdx))
-		h.transcode(w, r, clean, mode, itemID, q, startSec, audioIdx)
-	default:
-		h.passthrough(w, r, clean)
-	}
 }
 
 // sidecarSubtitleMIME maps the catalog's `format` column to the wire
@@ -572,9 +456,6 @@ func (h *Handler) EmbeddedSubtitle(w http.ResponseWriter, r *http.Request) {
 	h.serveSubtitleExtract(w, r, clean, idx, itemID, itemID+"#sub:"+idxStr)
 }
 
-// errProgressiveMoved answers a progressive transcode with LIVE_WORKER_MODE on.
-var errProgressiveMoved = errors.New("progressive transcoding moved to HLS")
-
 // subtitleStart is a subtitle request's ?t=, whole seconds, as it always was.
 func subtitleStart(r *http.Request) int {
 	if v := r.URL.Query().Get("t"); v != "" {
@@ -798,18 +679,15 @@ func (h *Handler) ensureSubtitleCached(ctx context.Context, src string, idx, sta
 }
 
 // noOriginal answers a request for the item itemID that has no original to
-// read (none, retired, gone from the storage) from its package: serve, when
-// set, serves it; without serve only the original can answer and it is 404
-// errNeedsOriginal. 404 errNotPlayable when katalog-api names a package that
-// cannot be read. false when the item has no package either: the caller
-// answers as it did.
+// read (none, retired, gone from the storage) from its package: serve serves
+// it. 404 errNotPlayable when katalog-api names a package that cannot be
+// read. false when the item has no package either: the caller answers as it
+// did.
 func (h *Handler) noOriginal(w http.ResponseWriter, r *http.Request, itemID string, serve func(*source)) bool {
 	src, notPlayable := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
 	switch {
-	case src != nil && serve != nil:
-		serve(src)
 	case src != nil:
-		http.Error(w, errNeedsOriginal.Error(), http.StatusNotFound)
+		serve(src)
 	case notPlayable:
 		http.Error(w, errNotPlayable.Error(), http.StatusNotFound)
 	default:
@@ -1060,149 +938,4 @@ func subtitleNames(tracks []TrackInfo) []string {
 		names[i] = subtitleDisplayName(t.Language, t.Title, t.Forced)
 	}
 	return names
-}
-
-// passthrough streams the file directly with full byte-range support
-// (Spring's old behaviour, ported to Go).
-func (h *Handler) passthrough(w http.ResponseWriter, r *http.Request, path string) {
-	f, err := os.Open(path)
-	if err != nil {
-		http.Error(w, "open: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	defer f.Close()
-	stat, err := f.Stat()
-	if err != nil {
-		http.Error(w, "stat: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	size := stat.Size()
-	ct := mime.TypeByExtension(filepath.Ext(path))
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Accept-Ranges", "bytes")
-
-	rng := r.Header.Get("Range")
-	if rng == "" {
-		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-		w.WriteHeader(http.StatusOK)
-		n, _ := io.Copy(w, f)
-		metrics.BytesServed.WithLabelValues("passthrough").Add(float64(n))
-		return
-	}
-	start, end, ok := parseRange(rng, size)
-	if !ok {
-		w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(size, 10))
-		http.Error(w, "invalid range", http.StatusRequestedRangeNotSatisfiable)
-		return
-	}
-	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		http.Error(w, "seek: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	length := end - start + 1
-	w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10)+"/"+strconv.FormatInt(size, 10))
-	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-	w.WriteHeader(http.StatusPartialContent)
-	n, _ := io.CopyN(w, f, length)
-	metrics.BytesServed.WithLabelValues("passthrough").Add(float64(n))
-}
-
-// transcode runs ffmpeg with the chosen mode and streams the fragmented
-// MP4 output. No Range support — Content-Length is unknown until ffmpeg
-// finishes, so we use chunked transfer. `q` and `startSec` come from
-// the client; the client uses them to step down quality on stalls and to
-// resume from the current playback position after a switch.
-func (h *Handler) transcode(w http.ResponseWriter, r *http.Request, path, mode, itemID string, q Quality, startSec, audioIdx int) {
-	if r.Header.Get("Range") != "" {
-		// Browsers issue a Range probe on the very first request. For
-		// transcoded streams we can't seek arbitrarily, so reply 200 OK
-		// and let the player play forward. Returning 416 would cause the
-		// browser to abort.
-		w.Header().Set("X-Stream-Range", "ignored-during-transcode")
-	}
-	w.Header().Set("Content-Type", "video/mp4")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-
-	cmd := BuildFFmpeg(r.Context(), h.FFmpegBin, h.TranscodePreset, h.AACEncoder, path, mode, q, startSec, audioIdx)
-	log.Printf("play %s: %s q=%s start=%ds audio=%d", itemID, mode, q.Name, startSec, audioIdx)
-
-	metrics.TranscodesActive.Inc()
-	defer metrics.TranscodesActive.Dec()
-	sessionStart := time.Now()
-	cw := &countingWriter{w: w, mode: mode}
-	if err := PipeFFmpegTo(cmd, cw, itemID); err != nil {
-		// At this point headers are already flushed — best we can do is log.
-		// ClientAbortedError is normal (browser scrubbed/closed).
-		log.Printf("play %s: %s pipe ended: %v", itemID, mode, err)
-	}
-	metrics.TranscodeDuration.WithLabelValues(mode).Observe(time.Since(sessionStart).Seconds())
-}
-
-// countingWriter wraps an http.ResponseWriter to bump the per-mode bytes
-// counter as ffmpeg writes its chunked output. Stays a writer-only adapter
-// (no need to surface http.Flusher etc. — ffmpeg writes fast enough that
-// the underlying writer's buffering is fine).
-type countingWriter struct {
-	w    interface{ Write([]byte) (int, error) }
-	mode string
-}
-
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	if n > 0 {
-		metrics.BytesServed.WithLabelValues(c.mode).Add(float64(n))
-	}
-	return n, err
-}
-
-// parseRange handles `bytes=start-end`, `bytes=start-`, `bytes=-suffix`.
-// Returns inclusive start..end (both bounds within file).
-func parseRange(h string, size int64) (start, end int64, ok bool) {
-	if !strings.HasPrefix(h, "bytes=") {
-		return 0, 0, false
-	}
-	spec := strings.TrimPrefix(h, "bytes=")
-	if i := strings.IndexByte(spec, ','); i >= 0 {
-		spec = spec[:i]
-	}
-	dash := strings.IndexByte(spec, '-')
-	if dash < 0 {
-		return 0, 0, false
-	}
-	s, e := strings.TrimSpace(spec[:dash]), strings.TrimSpace(spec[dash+1:])
-	if s == "" {
-		n, err := strconv.ParseInt(e, 10, 64)
-		if err != nil || n <= 0 {
-			return 0, 0, false
-		}
-		start = size - n
-		if start < 0 {
-			start = 0
-		}
-		end = size - 1
-	} else {
-		ss, err := strconv.ParseInt(s, 10, 64)
-		if err != nil {
-			return 0, 0, false
-		}
-		start = ss
-		if e == "" {
-			end = size - 1
-		} else {
-			ee, err := strconv.ParseInt(e, 10, 64)
-			if err != nil {
-				return 0, 0, false
-			}
-			end = ee
-		}
-	}
-	if start < 0 || end >= size || start > end {
-		return 0, 0, false
-	}
-	_ = passthroughBuf
-	return start, end, true
 }

@@ -534,3 +534,67 @@ func TestAnUnclassifiedRouteRefusesAMarkedPass(t *testing.T) {
 		}
 	}
 }
+
+// The gate holds both ids of a title route to the pass's title: the route
+// parameter the handlers serve and the id of the route it classified. A
+// request whose route context names another title than its path is
+// refused, whichever of the two is the other. (#8)
+func TestTheGateHoldsBothIdsOfTheTitle(t *testing.T) {
+	v, err := auth.New(context.Background(), oidcIssuer(t), "chino-web", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := auth.NewSigner(signingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v = v.WithStreamSigner(s)
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	root := chi.NewRouter()
+	root.Get("/api/play/{itemId}/master.m3u8", ok)
+	gate := v.Middleware(heldToItsTitle(root)(ok))
+	p := pass(t, castUser(heldItem))
+	for _, c := range []struct {
+		path, routed string
+		want         int
+	}{
+		{heldItem, heldItem, http.StatusOK},
+		{heldItem, otherItem, http.StatusForbidden},
+		{otherItem, heldItem, http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/play/"+c.path+"/master.m3u8", nil)
+		req.Header.Set("Authorization", "Stream "+p)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("itemId", c.routed)
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+		w := httptest.NewRecorder()
+		gate.ServeHTTP(w, req)
+		if w.Code != c.want {
+			t.Errorf("the path's id %s, the routed one %s: %d %q, want %d", c.path, c.routed, w.Code, w.Body, c.want)
+		}
+	}
+}
+
+// GET /api/play/{itemId}, the progressive play, is not a route: the router
+// lists it nowhere, the table classes no such route, and a request for a
+// title's bare path is 404, the title packaged and the pass valid. (#10)
+func TestTheBarePlayPathIsNotARoute(t *testing.T) {
+	h, _ := heldRouter(t)
+	for _, rt := range routesOf(t, h) {
+		if rt.pattern == "/api/play/{itemId}" || rt.pattern == "/api/play/{itemId}/" {
+			t.Errorf("the router has %s", rt)
+		}
+	}
+	for name := range routeClasses {
+		if strings.HasSuffix(name, " /api/play/{itemId}") {
+			t.Errorf("routeClasses names %s", name)
+		}
+	}
+	for _, c := range carriers {
+		for _, path := range []string{"/api/play/" + heldItem, "/api/play/" + heldItem + "/"} {
+			if w := ask(h, http.MethodGet, path, "caps=avc,aac", pass(t, "user-1"), c.with); w.Code != http.StatusNotFound {
+				t.Errorf("%s, %s: %d %q, want 404", path, c.name, w.Code, w.Body)
+			}
+		}
+	}
+}

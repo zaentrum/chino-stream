@@ -600,8 +600,7 @@ func (h *HLSHandler) serveOnTheFlyMaster(w http.ResponseWriter, r *http.Request,
 	//   video NOT OK               transcode    → /{q}/    full libx264/NVENC ladder
 	//
 	// Remux re-encodes video here: the window transcoder has no
-	// video-copy mode. Only the progressive /api/play stream
-	// (BuildFFmpeg's remux branch) stream-copies video. Routing remux
+	// video-copy mode. Routing remux
 	// through /copy/ with only the audio re-encoded is not a contained
 	// change. It needs:
 	//   - a video-only copy variant beside the windowed audio

@@ -92,14 +92,12 @@ func NewRouter(d Deps) (http.Handler, error) {
 	// is, as katalog-api answers it (cached, play/resolve.go).
 	packages := play.NewResolver(d.Catalog)
 	playH := &play.Handler{
-		Catalog:         d.Catalog,
-		Packages:        packages,
-		MediaRoot:       d.MediaRoot,
-		FFmpegBin:       d.FFmpegBin,
-		FFprobeBin:      d.FFprobeBin,
-		TranscodePreset: d.TranscodePreset,
-		UseNVENC:        d.UseNVENC,
-		AACEncoder:      aacEncoder,
+		Catalog:    d.Catalog,
+		Packages:   packages,
+		MediaRoot:  d.MediaRoot,
+		FFmpegBin:  d.FFmpegBin,
+		FFprobeBin: d.FFprobeBin,
+		UseNVENC:   d.UseNVENC,
 		// Share the HLS cache root so subtitle .vtt extracts go
 		// through the same disk budget + sweeper as HLS segments.
 		CacheDir: d.HLSCacheDir,
@@ -145,9 +143,9 @@ func NewRouter(d Deps) (http.Handler, error) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 
-	// Prometheus scrape target — un-authed because the chino-stream
-	// Service is cluster-internal; only hyperv-prometheus (grafana ns)
-	// reaches it.
+	// The service's metrics, for the installation's own metrics
+	// collector. It takes no credential and serves nothing of a title:
+	// it is for what runs beside the service, and is never published.
 	r.Method("GET", "/metrics", metrics.Handler())
 
 	r.Group(func(r chi.Router) {
@@ -155,9 +153,6 @@ func NewRouter(d Deps) (http.Handler, error) {
 		// A pass with an item mark is held to its title (held.go): every
 		// route here is classified in routeClasses.
 		r.Use(heldToItsTitle(r0))
-		// Legacy progressive-MP4 endpoint kept around for fallback /
-		// quick smoke tests; chino-web no longer uses it on the HLS
-		// cutover.
 		// Listing of items that have a finished CMAF package on disk.
 		// Used by the Zap pager to filter its candidate pool to
 		// instant-start items. Registered BEFORE /api/play/{itemId}
@@ -172,7 +167,6 @@ func NewRouter(d Deps) (http.Handler, error) {
 		// (chi prefers static-over-wildcard but explicit ordering
 		// removes the surprise — same shape as packaged-ids above).
 		r.Get("/api/play/zap-feed", hlsH.ZapFeed)
-		r.Get("/api/play/{itemId}", playH.Play)
 		r.Get("/api/play/{itemId}/info", playH.Info)
 		// Embedded-subtitle extractor — runs ffmpeg with -map 0:s:N -c:s
 		// webvtt so the browser can mount the result as a <track>. Tokens

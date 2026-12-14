@@ -74,9 +74,6 @@ func (s *source) label() string {
 // backup can bring it back.
 var errNotPlayable = errors.New("not playable: the original was retired and its package is missing")
 
-// errNeedsOriginal answers what only the original can serve.
-var errNeedsOriginal = errors.New("progressive playback needs the original")
-
 // packageSource is the package of the item itemID as an on-the-fly source,
 // the version pin selects as for its renditions; nil when there is none.
 // notPlayable when katalog-api names a package none of whose folders can be

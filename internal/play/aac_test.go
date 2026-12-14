@@ -78,23 +78,6 @@ func TestDetectAACEncoderAsksFFmpeg(t *testing.T) {
 	}
 }
 
-// The progressive pipeline encodes with the detected encoder in both modes
-// that touch audio, stereo at 48 kHz.
-func TestBuildFFmpegEncodesAudioWithTheDetectedEncoder(t *testing.T) {
-	for _, mode := range []string{"remux", "transcode"} {
-		for _, enc := range []string{"aac", "libfdk_aac"} {
-			args := BuildFFmpeg(context.Background(), "ffmpeg", "veryfast", enc, "/m/a.mkv", mode, QualityLadder["high"], 0, 0).Args
-			if argAfter(args, "-c:a") != enc || argAfter(args, "-ac") != "2" || argAfter(args, "-ar") != "48000" {
-				t.Errorf("%s with %s: %v", mode, enc, args)
-			}
-		}
-	}
-	args := BuildFFmpeg(context.Background(), "ffmpeg", "veryfast", "", "/m/a.mkv", "remux", QualityLadder["high"], 0, 0).Args
-	if argAfter(args, "-c:a") != "aac" {
-		t.Errorf("no detected encoder: -c:a %q, want the native aac", argAfter(args, "-c:a"))
-	}
-}
-
 // The audio rendition — the request that answered 500/502 with "Unknown
 // encoder 'libfdk_aac'" — runs ffmpeg with the encoder the handler was given,
 // stereo, at windowAudioBitrate.

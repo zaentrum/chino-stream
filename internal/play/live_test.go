@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/zaentrum/live-worker/api"
 	"github.com/zaentrum/live-worker/cmaf"
@@ -584,33 +582,6 @@ func TestLiveShadowAsksTheWorkerForWhatFFmpegServed(t *testing.T) {
 	settle(t, h.Live)
 	if a := segmentCalls(fw, api.TrackAudio); len(a) != 1 || a[0].req.Priority != api.PriorityPrefetch {
 		t.Errorf("audio shadow calls %+v", a)
-	}
-}
-
-// With LIVE_WORKER_MODE on the progressive transcode answers 404; the
-// original's byte ranges stay.
-func TestLiveProgressiveTranscodeIsGone(t *testing.T) {
-	captureLog(t)
-	fw := newFakeWorker(t)
-	root, src := mediaFile(t, "film.mp4")
-	if err := os.WriteFile(src, []byte("0123456789"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	ph := &Handler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFmpegBin: fakeBin(t, "ffmpeg", "exit 1"),
-		FFprobeBin: probeFFprobe(t, liveProbe("mov,mp4,m4a,3gp,3g2,mj2", "h264", 1280, 720, "aac", "10.0")), Live: fw.live(LiveWorkerOn)}
-	for _, path := range []string{"/api/play/i1?t=4", "/api/play/i1?force_transcode=1"} {
-		if w := getPlay(ph, path); w.Code != 404 || !strings.Contains(w.Body.String(), "progressive transcoding moved to HLS") {
-			t.Errorf("%s: %d %q", path, w.Code, w.Body)
-		}
-	}
-	r := httptest.NewRequest(http.MethodGet, "/api/play/i1", nil)
-	r.Header.Set("Range", "bytes=2-4")
-	rt := chi.NewRouter()
-	rt.Get("/api/play/{itemId}", ph.Play)
-	w := httptest.NewRecorder()
-	rt.ServeHTTP(w, r)
-	if w.Code != 206 || w.Body.String() != "234" {
-		t.Errorf("byte range: %d %q", w.Code, w.Body)
 	}
 }
 

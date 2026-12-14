@@ -46,7 +46,6 @@ func retiredLibrary(t *testing.T, ffmpegBin string) (*library, *HLSHandler, *Han
 // mounts them.
 func getPlay(h *Handler, path string) *httptest.ResponseRecorder {
 	r := chi.NewRouter()
-	r.Get("/api/play/{itemId}", h.Play)
 	r.Get("/api/play/{itemId}/info", h.Info)
 	r.Get("/api/play/{itemId}/subtitles/{streamIndex}.vtt", h.EmbeddedSubtitle)
 	w := httptest.NewRecorder()
@@ -62,7 +61,7 @@ func getPlay(h *Handler, path string) *httptest.ResponseRecorder {
 // audio rendition, its one track 0:a:0), read as concat: of its init and
 // segments with -seek_timestamp 1, never through the HLS demuxer; the
 // transcode cached per version. Nothing of it is stream-copied (/copy/ is
-// 404) and the progressive stream needs the original.
+// 404).
 func TestATitleWithoutItsOriginalPlaysOnTheFlyFromItsPackage(t *testing.T) {
 	state := t.TempDir()
 	l, h, ph := retiredLibrary(t, windowFFmpeg(t, state, 0, 4, ""))
@@ -126,15 +125,11 @@ func TestATitleWithoutItsOriginalPlaysOnTheFlyFromItsPackage(t *testing.T) {
 		t.Errorf("the transcode is not cached under the version's key")
 	}
 
-	// Nothing of a package is stream-copied; the progressive stream needs
-	// the original.
+	// Nothing of a package is stream-copied.
 	for _, route := range []string{"copy/index.m3u8", "copy/init.mp4", "copy/0.m4s"} {
 		if w := get(h, url(route+query)); w.Code != 404 || !strings.Contains(w.Body.String(), "stream copy needs the original") {
 			t.Errorf("%s: %d %q", route, w.Code, w.Body)
 		}
-	}
-	if w := getPlay(ph, url("")[:len(url(""))-1]); w.Code != 404 || !strings.Contains(w.Body.String(), "progressive playback needs the original") {
-		t.Errorf("progressive: %d %q", w.Code, w.Body)
 	}
 
 	// /play/info says what the client gets.
@@ -259,10 +254,10 @@ printf 'WEBVTT\n\nNOTE %s\n' "$src"`)
 }
 
 // A title whose original is retired and whose package katalog-api names
-// but the storage does not have complete cannot be played: its master,
-// /play/info and the progressive stream say so (404); only a backup brings
-// it back. A title that never had a package and whose original is gone is
-// 404 as it always was.
+// but the storage does not have complete cannot be played: its master, a
+// segment and /play/info say so (404); only a backup brings it back. A
+// title that never had a package and whose original is gone is 404 as it
+// always was.
 func TestATitleWithoutOriginalOrCompletePackageIsNotPlayable(t *testing.T) {
 	l, h, ph := retiredLibrary(t, windowFFmpeg(t, t.TempDir(), 0, 4, ""))
 	for _, v := range []string{libNew, libOld} {
@@ -271,10 +266,9 @@ func TestATitleWithoutOriginalOrCompletePackageIsNotPlayable(t *testing.T) {
 		}
 	}
 	for name, w := range map[string]*httptest.ResponseRecorder{
-		"master":      get(h, "/api/play/"+libItem+"/master.m3u8?caps=avc,aac"),
-		"segment":     get(h, "/api/play/"+libItem+"/high/0.m4s"),
-		"info":        getPlay(ph, "/api/play/"+libItem+"/info?caps=avc,aac"),
-		"progressive": getPlay(ph, "/api/play/"+libItem),
+		"master":  get(h, "/api/play/"+libItem+"/master.m3u8?caps=avc,aac"),
+		"segment": get(h, "/api/play/"+libItem+"/high/0.m4s"),
+		"info":    getPlay(ph, "/api/play/"+libItem+"/info?caps=avc,aac"),
 	} {
 		if w.Code != 404 || !strings.Contains(w.Body.String(), "not playable: the original was retired and its package is missing") {
 			t.Errorf("%s: %d %q", name, w.Code, w.Body)
