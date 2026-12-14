@@ -66,3 +66,23 @@ func TestRequestLoggerRedactsCredentials(t *testing.T) {
 		t.Errorf("the handler saw %q", seen)
 	}
 }
+
+// A credential of an Authorization header quoted in text is blanked out:
+// a stream pass ("Stream"), a bearer and a cast session, as a header line,
+// a Go map and JSON print it; other text with those words is left alone.
+func TestRedactURLBlanksAQuotedAuthorization(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"Authorization: Stream dXNlcnwx.c2ln", "Authorization: Stream REDACTED"},
+		{"authorization: stream dXNlcnwx.c2ln\r\n", "authorization: stream REDACTED\r\n"},
+		{"map[Authorization:[Stream dXNlcnwx.c2ln] Accept:[*/*]]", "map[Authorization:[Stream REDACTED] Accept:[*/*]]"},
+		{`{"Authorization":"Stream dXNlcnwx.c2ln"}`, `{"Authorization":"Stream REDACTED"}`},
+		{"Authorization: Bearer eyJhbGci.e30.c2ln", "Authorization: Bearer REDACTED"},
+		{"Authorization: Cast c2Vzc2lvbg", "Authorization: Cast REDACTED"},
+		{"the stream copy of a stream dXNlcnwx", "the stream copy of a stream dXNlcnwx"},
+	}
+	for _, tc := range cases {
+		if got := RedactURL(tc.in); got != tc.want {
+			t.Errorf("RedactURL(%q)\n got %q\nwant %q", tc.in, got, tc.want)
+		}
+	}
+}

@@ -17,7 +17,8 @@ never works a path out itself ([below](#where-a-title-plays-from)).
 ```
 cmd/chino-stream/main.go        # entrypoint, env config, chi router wiring
 internal/http/router.go         # routes: /healthz, /readyz, /metrics, /api/play/*
-internal/auth/                  # OIDC bearer verification + per-stream token checks
+internal/http/held.go           # every route's class: what a pass held to one title opens
+internal/auth/                  # OIDC bearer verification + stream pass checks (header, item mark)
 internal/catalog/client.go      # thin HTTP client to the catalog API
 internal/mkv/                   # Matroska: header, tracks, Cues and blocks by byte range
 internal/streamcopy/            # an original's tracks copied into CMAF: its index, its segments
@@ -72,9 +73,10 @@ Dockerfile
 | GET    | `/api/play/{itemId}/extras/{extraId}/{vN\|aN\|sN}/…` | its renditions, as a packaged title's |
 | GET    | `/api/play/{itemId}/extras/{extraId}/{high\|medium\|low}/…`, `audio/{n}/…` | its on-the-fly HLS |
 
-Every `/api/play` route takes a bearer or `?stream=<token>` (chino-api's
-stream token). The URIs inside a playlist carry the request's query, so the
-token, `caps` and `q` ride along on every fetch — and `v`, the version a
+Every `/api/play` route takes a bearer, or chino-api's stream pass in
+`?stream=<pass>` or in the header `Authorization: Stream <pass>`
+([below](#stream-passes)). The URIs inside a playlist carry the request's
+query, so a pass in `?stream=`, `caps` and `q` ride along on every fetch — and `v`, the version a
 session is pinned to, and `lw=1` on a session of the live pipeline
 ([below](#the-live-worker)). A packaged rendition's playlist and its I-frame playlist (a title's
 and an extra's) name each init segment their `#EXT-X-MAP` names with the
@@ -111,6 +113,68 @@ on — with every link of the path followed first; anything else is 403. They
 are cached by the browser alone (`private`: a script for good, its id new
 with every package, a font for a day, then revalidated by its `ETag`), and
 sent with `X-Content-Type-Options: nosniff`.
+
+## Stream passes
+
+A stream pass is chino-api's: `base64url(<user part>|<expiry, Unix
+seconds>) "." base64url(HMAC-SHA256)`, signed with `STREAM_SIGNING_KEY`. The
+user part is an account's id and then chino-api's marks, each a `;`, a name,
+`=` and a value without a `;`: `;libraries=`, `;max_height=`,
+`;max_rating=`, and `;cast=<session id>` on a cast session's pass. This
+service checks the signature and the expiry, and reads one mark: the item
+mark.
+
+**In the header.** A request brings its pass in `?stream=<pass>` or in
+`Authorization: Stream <pass>` (the scheme in any case, as every HTTP
+scheme; `Bearer` stays the OIDC access token's). A pass in the header is the
+request's credential: one that does not verify is a 401, whatever the query
+holds. The handlers get the request without the header and without the
+query's `stream` and `token` parameters (by their names as the query decodes
+them), the rest of the query as it came. So no answer holds a pass that came
+in the header: not the URIs of a playlist (packaged, on the fly, an extra's),
+not `/info`, no header of an answer, and no request to katalog-api. A
+playlist cached for a pass in `?stream=` is kept by a key that holds the
+parameter, so a request with its pass in the header is never served a body
+with another's pass, and the other way round. A pass in `?stream=` works as
+before, and the playlists carry it on.
+
+**The item mark.** `;item=<item id>` holds a pass to one title. With it,
+every route of a title answers only for the title it names, the id compared
+byte for byte with the route's `{itemId}`, and answers any other title
+`403 the pass is for another title`:
+
+- the routes under `/api/play/{itemId}`: its masters, playlists, init and
+  media segments (packaged, on the fly, the stream copy), its I-frame
+  playlists, its embedded subtitles and WebVTT renditions, its trickplay,
+  `/info`, `prewarm`, and its extras (`extras/{extraId}/…`, served only as
+  the title's);
+- `/api/play/subs/{subID}.*` and `/api/play/fonts/{fontID}.*`, by the title
+  katalog-api answers for the subtitle or the font, before anything is
+  served.
+
+Every route that belongs to no title, `/api/play/zap-feed` and
+`/api/play/packaged-ids`, answers a marked pass `403 a pass for one title
+opens no route without a title`, and so does every route not classified.
+`/healthz`, `/readyz` and `/metrics` take no credential. A pass with two
+item marks, or one without a value, opens no route. A pass without the mark,
+a bearer, and every request with `AUTH_ENABLED=false` are answered as
+before. Which route is which is one table, `routeClasses` in
+`internal/http/held.go`; `TestEveryRouteIsHeldToItsTitle` walks the router
+and fails for a route it does not name.
+
+**A cast session's pass.** chino-api sends the pass of a cast session as
+
+```
+Authorization: Stream <pass>
+user part: <sender's id>;cast=<session id>;item=<item id><the sender's marks>
+```
+
+the item mark right after `;cast=` and before the marks of the sender's
+rights, whose cap stays last, and nothing in `?stream=`. Then the session's
+pass opens its title alone, and is in no answer it gets. Until chino-api
+sends both, a `;cast=` pass without an item mark, or in `?stream=`, is
+answered as any pass; the last step, once chino-api sends both, is that this
+service refuses a `;cast=` pass that carries no item mark.
 
 ## Where a title plays from
 

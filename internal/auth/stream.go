@@ -79,3 +79,58 @@ func (s *Signer) Verify(token string) (userID string, err error) {
 	}
 	return userID, nil
 }
+
+// ItemMark is the name of the mark that holds a pass to one title: the user
+// part of such a pass holds ";item=<the title's id>", in the syntax of
+// chino-api's other marks (";libraries=", ";max_height=", ";max_rating=",
+// ";cast="): a ";", the mark's name, "=" and a value that holds no ";".
+// chino-api refuses a ";" in a subject, so the user part's first piece is
+// the account's id and every piece after a ";" is a mark.
+const ItemMark = "item"
+
+// Pass is what a verified stream pass carries here: its user part, as
+// Verify returns it, and whether an item mark holds it to one title (Held)
+// and which (Item). A pass whose user part has more than one item mark, or
+// one with no value, is held to no title at all: it opens no route.
+type Pass struct {
+	User string
+	Item string
+	Held bool
+}
+
+// MayServe reports whether the pass opens a route of the title itemID: any
+// title for a pass without an item mark, only the one its mark names, byte
+// for byte, for a pass with one.
+func (p Pass) MayServe(itemID string) bool {
+	return !p.Held || p.Item != "" && p.Item == itemID
+}
+
+// VerifyPass is Verify with the item mark the pass's user part carries.
+func (s *Signer) VerifyPass(token string) (Pass, error) {
+	user, err := s.Verify(token)
+	if err != nil {
+		return Pass{}, err
+	}
+	item, held := itemOf(user)
+	return Pass{User: user, Item: item, Held: held}, nil
+}
+
+// itemOf is the title the item mark of the user part user names, and
+// whether it has one. Two item marks, or one without a value, hold it to
+// none ("", true).
+func itemOf(user string) (item string, held bool) {
+	pieces := strings.Split(user, ";")
+	n := 0
+	for _, piece := range pieces[1:] {
+		name, value, _ := strings.Cut(piece, "=")
+		if name != ItemMark {
+			continue
+		}
+		n++
+		item = value
+	}
+	if n != 1 {
+		item = ""
+	}
+	return item, n > 0
+}

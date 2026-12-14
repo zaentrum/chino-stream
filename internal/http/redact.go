@@ -14,7 +14,9 @@ import (
 // play URL chino-api proxies (the token authorises a user's media for
 // hours), ?token=<OIDC access token> from clients that cannot set a header.
 // chi's request logger wrote them out verbatim, one line per segment.
-// requestLogger logs the same line with their values replaced.
+// requestLogger logs the same line with their values replaced. A pass in
+// the Authorization header ("Stream <pass>") is in no line of it: the line
+// holds no header, and RedactURL blanks out a quoted one as well.
 
 // credentialParam matches a credential-carrying query parameter and its
 // value, in a URL or in text quoting one: the names the play routes accept
@@ -24,10 +26,19 @@ var credentialParam = regexp.MustCompile(`(?i)((?:^|[?&;]|%3f|%26)` +
 	`(?:token|stream|access_token|id_token|refresh_token|code|client_secret|password|api_key|apikey)` +
 	`(?:=|%3d))[^&#\s"'\\]+`)
 
-// RedactURL returns s — a URL, a request URI or text quoting one — with the
-// value of every credential query parameter replaced by REDACTED.
+// credentialHeader matches an Authorization header quoted in text and its
+// credential: "Authorization: Stream <pass>" (a stream pass in place of
+// ?stream=), "Bearer <token>" and chino-api's "Cast <session>", as a header
+// line, a Go map or JSON prints it, the name and the scheme in any case.
+var credentialHeader = regexp.MustCompile(`(?i)(authorization["']?\s*[:=]?\s*(?:\[\s*)?["']?\s*` +
+	`(?:stream|bearer|cast)\s+)[^\s"'\],;]+`)
+
+// RedactURL returns s — a URL, a request URI or text quoting one, or text
+// quoting an Authorization header — with the value of every credential
+// query parameter, and the credential of the header, replaced by REDACTED.
 func RedactURL(s string) string {
-	return credentialParam.ReplaceAllString(s, "${1}REDACTED")
+	s = credentialParam.ReplaceAllString(s, "${1}REDACTED")
+	return credentialHeader.ReplaceAllString(s, "${1}REDACTED")
 }
 
 // redactingLogFormatter is chi's DefaultLogFormatter logging the request

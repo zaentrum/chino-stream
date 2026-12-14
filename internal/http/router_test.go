@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zaentrum/chino-stream/internal/play"
 )
@@ -110,5 +111,38 @@ func TestReadyzWithTheLiveWorker(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Errorf("on without a URL: /readyz %d", w.Code)
+	}
+}
+
+// The request log holds no pass that came in the Authorization header: the
+// line names no header, and a copy of the pass in the query is blanked out
+// as before.
+func TestRouterRequestLogHoldsNoHeaderPass(t *testing.T) {
+	rd, wr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = wr // NewRouter hands its request logger os.Stdout
+	h, err := NewRouter(Deps{FFmpegBin: "ffmpeg", FFprobeBin: "ffprobe", HLSCacheDir: t.TempDir(),
+		OIDCIssuer: oidcIssuer(t), OIDCAudience: "chino-web", AuthEnabled: true, StreamSigningKey: signingKey,
+		Catalog: katalogAnswering(t, nil)})
+	os.Stdout = stdout
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := userToken(t, "sender-1;cast=42;item=5ab5ab00-0000-4000-8000-000000000001", time.Now().Add(time.Hour))
+	sig := p[strings.IndexByte(p, '.')+1:]
+	for _, target := range []string{"/api/play/5ab5ab00-0000-4000-8000-000000000001/master.m3u8",
+		"/api/play/5ab5ab00-0000-4000-8000-000000000001/master.m3u8?stream=" + p, "/api/play/zap-feed", "/healthz"} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", "Stream "+p)
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	_ = wr.Close()
+	out, _ := io.ReadAll(rd)
+	if strings.Contains(string(out), sig) || !strings.Contains(string(out), "master.m3u8?stream=REDACTED") ||
+		strings.Count(string(out), "\n") < 4 {
+		t.Errorf("request log: %q", out)
 	}
 }

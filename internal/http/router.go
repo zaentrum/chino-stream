@@ -129,6 +129,7 @@ func NewRouter(d Deps) (http.Handler, error) {
 	play.StartZapPoolWorker(context.Background(), hlsH)
 
 	r := chi.NewRouter()
+	r0 := r
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	// middleware.Logger, with ?stream= / ?token= values blanked out.
@@ -151,6 +152,9 @@ func NewRouter(d Deps) (http.Handler, error) {
 
 	r.Group(func(r chi.Router) {
 		r.Use(verifier.Middleware)
+		// A pass with an item mark is held to its title (held.go): every
+		// route here is classified in routeClasses.
+		r.Use(heldToItsTitle(r0))
 		// Legacy progressive-MP4 endpoint kept around for fallback /
 		// quick smoke tests; chino-web no longer uses it on the HLS
 		// cutover.

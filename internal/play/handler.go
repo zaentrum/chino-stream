@@ -23,6 +23,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/zaentrum/live-worker/api"
 
+	"github.com/zaentrum/chino-stream/internal/auth"
 	"github.com/zaentrum/chino-stream/internal/catalog"
 	"github.com/zaentrum/chino-stream/internal/metrics"
 )
@@ -68,11 +69,32 @@ type Handler struct {
 	subLocks sync.Map // map[string]*sync.Mutex
 }
 
-// bearerFrom strips "Bearer " from the Authorization header. Used to forward
-// the user's OIDC token to katalog-api so it can apply per-tenant access
-// rules. Empty when the auth middleware ran in disabled mode.
+// bearerFrom is the bearer of the Authorization header ("Bearer <token>").
+// Used to forward the user's OIDC token to katalog-api so it can apply
+// per-tenant access rules. Empty for any other scheme: a stream pass in an
+// "Authorization: Stream" header is no bearer and goes nowhere.
 func bearerFrom(r *http.Request) string {
-	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	h := r.Header.Get("Authorization")
+	if !strings.HasPrefix(h, "Bearer ") {
+		return ""
+	}
+	return strings.TrimPrefix(h, "Bearer ")
+}
+
+// OtherTitle is the answer, 403, to a request whose pass an item mark holds
+// to another title than the one the route serves.
+const OtherTitle = "the pass is for another title"
+
+// heldElsewhere answers 403 (OtherTitle) and reports true when the request's
+// pass is held to another title than itemID (auth.MayServe): what the
+// routes whose title is known only from katalog-api's answer (a subtitle's,
+// a font's) check before they serve anything.
+func heldElsewhere(w http.ResponseWriter, r *http.Request, itemID string) bool {
+	if auth.MayServe(r.Context(), itemID) {
+		return false
+	}
+	http.Error(w, OtherTitle, http.StatusForbidden)
+	return true
 }
 
 // Play dispatches a play request: looks up the file, probes its codecs,
@@ -232,6 +254,9 @@ func (h *Handler) SidecarSubtitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "catalog: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	if heldElsewhere(w, r, a.ItemID) {
+		return
+	}
 	clean := filepath.Clean(a.Path)
 	// VobSub sibling: a request for /{id}.sub maps to the .sub file
 	// next to the catalog row's .idx path. Anything else uses the
@@ -309,6 +334,9 @@ func (h *Handler) StyledSubtitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "catalog: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	if heldElsewhere(w, r, a.ItemID) {
+		return
+	}
 	if a.StyledPath == "" {
 		http.Error(w, "the subtitle has no styled original", http.StatusNotFound)
 		return
@@ -355,6 +383,9 @@ func (h *Handler) Font(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Error(w, "catalog: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	if heldElsewhere(w, r, a.ItemID) {
 		return
 	}
 	ctype, known := fontMIME[a.Format]
