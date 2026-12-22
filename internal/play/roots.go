@@ -3,6 +3,7 @@ package play
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -57,7 +58,7 @@ func heldTo(clean string, roots []string, links bool) (file string, ok bool) {
 	if err != nil {
 		return clean, true
 	}
-	return real, underAnyResolved(real, roots)
+	return real, underAnyResolved(clean, real, roots)
 }
 
 // underAny reports whether the clean path is inside one of the folders roots.
@@ -71,12 +72,26 @@ func underAny(clean string, roots []string) bool {
 }
 
 // underAnyResolved is underAny of a path whose links are followed, each root
-// with its own followed too; one that is not there holds nothing.
-func underAnyResolved(real string, roots []string) bool {
+// with its own followed too; one that is not there holds nothing. written is
+// the clean path as it was named: the roots it lies in as written are read
+// first, the others only when none of those holds it, so that a hung mount
+// does not hold up what lies on another volume.
+func underAnyResolved(written, real string, roots []string) bool {
+	var others []string
+	holds := func(root string) bool {
+		r, err := followRoot(root)
+		return err == nil && underRoot(real, r)
+	}
 	for _, root := range roots {
-		if r, err := filepath.EvalSymlinks(root); err == nil && underRoot(real, r) {
+		if !underRoot(written, root) {
+			others = append(others, root)
+		} else if holds(root) {
 			return true
 		}
 	}
-	return false
+	return slices.ContainsFunc(others, holds)
 }
+
+// followRoot follows a root's links: it reads the root's volume, so one that
+// hangs holds it. A variable only so tests can see which roots are read.
+var followRoot = filepath.EvalSymlinks

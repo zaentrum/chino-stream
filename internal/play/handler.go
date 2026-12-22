@@ -329,7 +329,7 @@ func (h *Handler) packageFile(ctx context.Context, itemID, path, sub string) (st
 	if err != nil {
 		return "", err
 	}
-	if !h.servableResolved(real) {
+	if !h.servableResolved(filepath.Clean(path), real) {
 		return "", errOutsidePackage
 	}
 	for _, again := range []bool{false, true} {
@@ -354,9 +354,9 @@ func (h *Handler) packageFile(ctx context.Context, itemID, path, sub string) (st
 }
 
 // servableResolved is servable of a path whose links are followed, each root
-// with its own followed too.
-func (h *Handler) servableResolved(real string) bool {
-	return underAnyResolved(real, append([]string{legacyPackageStore}, mediaRoots(h.MediaRoot)...))
+// with its own followed too; written is the path as it was named.
+func (h *Handler) servableResolved(written, real string) bool {
+	return underAnyResolved(written, real, append([]string{legacyPackageStore}, mediaRoots(h.MediaRoot)...))
 }
 
 // servable is the file to open for a clean path a subtitle of a package is
