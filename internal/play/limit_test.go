@@ -2,6 +2,7 @@ package play
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 
 	"github.com/zaentrum/chino-stream/internal/catalog"
 )
@@ -279,6 +282,39 @@ func TestASourceOfUnknownSizeIsNotEncodedForALimitedRequest(t *testing.T) {
 		if code := get(h, "/api/play/i1/"+route).Code; code != http.StatusOK {
 			t.Errorf("%s with no limit: %d", route, code)
 		}
+	}
+}
+
+// What the transcode ladder makes for a limited request is no taller than the
+// limit: for a segment, an init and a prewarm. (highest quality)
+func TestTheLadderEncodesWithinTheLimit(t *testing.T) {
+	for _, tc := range []struct{ route, limit, scale string }{
+		{"high/0.m4s", "720", "scale=1280:720,"}, // high is 1080 without a limit
+		{"high/init.mp4", "720", "scale=1280:720,"},
+		{"prewarm", "480", "scale=854:480,"},
+	} {
+		t.Run(tc.route, func(t *testing.T) {
+			inPlaceWarms(t)
+			captureLog(t)
+			probe := liveProbe("matroska,webm", "h264", 3840, 2160, "aac", "20.021")
+			h, state, _ := liveOriginal(t, probe, nil, LiveWorkerOff)
+			url := "/api/play/i1/" + tc.route + "?max_height=" + tc.limit
+			if tc.route == "prewarm" { // a POST, unlike the player's requests
+				router := chi.NewRouter()
+				router.Route("/api/play/{itemId}", h.Routes)
+				router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, url, nil))
+			} else {
+				get(h, url)
+			}
+			waitProductions(t, h)
+			args, err := os.ReadFile(filepath.Join(state, "args"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(args), tc.scale) {
+				t.Errorf("held to %s, encoded without %q:\n%s", tc.limit, tc.scale, args)
+			}
+		})
 	}
 }
 
