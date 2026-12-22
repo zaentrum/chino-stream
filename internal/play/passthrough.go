@@ -326,6 +326,11 @@ func (h *HLSHandler) copySource(w http.ResponseWriter, r *http.Request) *source 
 		http.Error(w, "stream copy needs the original", http.StatusNotFound)
 		return nil
 	}
+	// The copy is the original's own picture: none over the limit.
+	if !capsOf(r).fits(src.probe.Width, src.probe.Height) {
+		refuseTaller(w)
+		return nil
+	}
 	return src
 }
 

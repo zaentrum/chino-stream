@@ -571,7 +571,7 @@ func (h *HLSHandler) Master(w http.ResponseWriter, r *http.Request) {
 	// the player would loop until the user gave up. Skip packaged in
 	// that case and fall through to the on-demand transcode path,
 	// which produces libx264 from the source file.
-	caps := ParseCaps(r.URL.Query().Get("caps"))
+	caps := capsOf(r)
 	if p, mf := h.playablePackage(r, caps); p != nil {
 		h.servePackagedMaster(w, r, p, mf)
 		return
@@ -804,7 +804,7 @@ func (h *HLSHandler) PackagedIDs(w http.ResponseWriter, _ *http.Request) {
 // Authn rides on the same verifier middleware as Master; the bearer
 // can come from Authorization or ?stream=token.
 func (h *HLSHandler) Prewarm(w http.ResponseWriter, r *http.Request) {
-	caps := ParseCaps(r.URL.Query().Get("caps"))
+	caps := capsOf(r)
 	tSec := 0.0
 	if v := r.URL.Query().Get("t"); v != "" {
 		if n, err := strconv.ParseFloat(v, 64); err == nil && n > 0 {
@@ -883,6 +883,9 @@ func (h *HLSHandler) Playlist(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
+	if !encodesWithin(w, r, src) {
+		return
+	}
 	durSec := float64(src.probe.DurationMs) / 1000.0
 	if durSec <= 0 {
 		http.Error(w, "source has no duration", http.StatusBadGateway)
@@ -930,10 +933,14 @@ func (h *HLSHandler) InitSegment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	// The HW height cap rides on the same ?caps= the master carried, so
-	// every leg (init / segment) re-derives the identical cache namespace
-	// and serves the bytes ensureVideoWindow wrote under it.
-	maxHeight := ParseCaps(r.URL.Query().Get("caps")).MaxVideoHeight()
+	// The HW height cap rides on the same ?caps= the master carried, and the
+	// limit on the same query, so every leg (init / segment) re-derives the
+	// identical cache namespace and serves the bytes ensureVideoWindow wrote
+	// under it.
+	if !encodesWithin(w, r, src) {
+		return
+	}
+	maxHeight := capsOf(r).MaxVideoHeight()
 	if h.pinned(r) {
 		h.serveLiveVideo(w, r, src, quality, ql, maxHeight, -1)
 		return
@@ -968,7 +975,10 @@ func (h *HLSHandler) Segment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	maxHeight := ParseCaps(r.URL.Query().Get("caps")).MaxVideoHeight()
+	if !encodesWithin(w, r, src) {
+		return
+	}
+	maxHeight := capsOf(r).MaxVideoHeight()
 	if h.pinned(r) {
 		h.serveLiveVideo(w, r, src, quality, ql, maxHeight, seg)
 		return

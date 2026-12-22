@@ -734,7 +734,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	// advertise mode=packaged to a phone that can't play HEVC, the player
 	// would happily mount the static stream, and the user would stare at
 	// a black frame at 00:00.
-	infoCaps := ParseCaps(r.URL.Query().Get("caps"))
+	infoCaps := capsOf(r)
 	p, mf, answer, err := h.Packages.itemPackageManifest(r.Context(), itemID, "")
 	if p != nil {
 		if packagedPlayableBy(mf, infoCaps) {

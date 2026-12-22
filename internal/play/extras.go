@@ -114,6 +114,10 @@ func (h *HLSHandler) extraFile(w http.ResponseWriter, r *http.Request, rel ...st
 	if p == nil {
 		return "", nil
 	}
+	if tallFile(p, capsOf(r), rel) {
+		refuseTaller(w)
+		return "", nil
+	}
 	return h.extraRetry(r, p, rel...)
 }
 
@@ -137,7 +141,7 @@ func (h *HLSHandler) extraRetry(r *http.Request, p *pkgDir, rel ...string) (stri
 	return p.path(rel...), func() string {
 		h.Packages.forgetComplete(p.dir)
 		again, err := h.extraPackage(r.Context(), chi.URLParam(r, "itemId"), chi.URLParam(r, "extraId"), true)
-		if err != nil || again == nil || again.dir == p.dir {
+		if err != nil || again == nil || again.dir == p.dir || tallFile(again, capsOf(r), rel) {
 			return ""
 		}
 		return again.path(rel...)
@@ -153,7 +157,7 @@ func (h *HLSHandler) ExtraMaster(w http.ResponseWriter, r *http.Request) {
 	if p == nil {
 		return
 	}
-	caps := ParseCaps(r.URL.Query().Get("caps"))
+	caps := capsOf(r)
 	mf, err := readPkgManifest(p)
 	if err != nil {
 		mf = nil
@@ -189,7 +193,7 @@ func (h *HLSHandler) ExtraInfo(w http.ResponseWriter, r *http.Request) {
 	if x, err := h.Packages.extra(r.Context(), extraID, false); err == nil {
 		area = x.PictureArea
 	}
-	caps := ParseCaps(r.URL.Query().Get("caps"))
+	caps := capsOf(r)
 	mf, err := readPkgManifest(p)
 	if err != nil {
 		// Its master is served as packaged then, and so it is described:

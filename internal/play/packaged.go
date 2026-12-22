@@ -48,20 +48,29 @@ func (h *HLSHandler) packagedFile(r *http.Request, rel ...string) (path string, 
 		}
 		return "", nil, err
 	}
+	caps := capsOf(r)
+	if tallFile(p, caps, rel) {
+		return "", nil, errTaller
+	}
 	return p.path(rel...), func() string {
 		h.Packages.forgetComplete(p.dir)
 		again, _, err := h.Packages.itemPackageAgain(r.Context(), itemID, pin, false)
-		if err != nil || again == nil || again.dir == p.dir {
+		if err != nil || again == nil || again.dir == p.dir || tallFile(again, caps, rel) {
 			return ""
 		}
 		return again.path(rel...)
 	}, nil
 }
 
-// packagedError answers a packaged request katalog-api could not resolve
+// packagedError answers a packaged request there is no path for: 403 for a
+// rendition over the request's limit; else one katalog-api could not resolve
 // (down, nothing cached of the item): 502, which players retry, where a file
 // that is not there is a 404.
 func packagedError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errTaller) {
+		refuseTaller(w)
+		return
+	}
 	log.Printf("resolve: %v", err)
 	http.Error(w, "catalog unavailable", http.StatusBadGateway)
 }
@@ -92,6 +101,9 @@ func packagedPlayableBy(mf *pkgmanifest.Manifest, caps Caps) bool {
 		return true
 	}
 	for _, v := range mf.Renditions.Video {
+		if !caps.fits(v.Width, v.Height) {
+			continue
+		}
 		fam := codecFamily(v.Codec)
 		if fam == "" {
 			// Unknown codec string — assume playable rather than
@@ -279,6 +291,9 @@ func servePlaylistBody(w http.ResponseWriter, r *http.Request, cached []byte, va
 	body := fillQuery(cached, values)
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "private, max-age=60")
+	// What a person is listed follows their credential: at one address a
+	// cache keeps it for that credential's header alone.
+	w.Header().Add("Vary", "Authorization")
 	w.Header().Set("ETag", etag)
 	_, _ = w.Write(body)
 	return body
@@ -316,7 +331,7 @@ func recordVariant(mf *pkgmanifest.Manifest) string {
 // bytes no player asked for — and no segments without t, since the player
 // may start anywhere (a resume, a Zap card's midpoint).
 func (h *HLSHandler) servePackagedMaster(w http.ResponseWriter, r *http.Request, p *pkgDir, mf *pkgmanifest.Manifest) {
-	caps := ParseCaps(r.URL.Query().Get("caps"))
+	caps := capsOf(r)
 	q := r.URL.Query().Get("q")
 	// An older shaka didn't emit VIDEO-RANGE, so a packaged HDR HEVC
 	// rendition is mis-signalled as SDR and HDR displays never engage HDR
@@ -1542,10 +1557,7 @@ func recordTitle(path string) (string, int) {
 // katalog-api's picture area of the title (area) as fractions of that
 // rung's frame (infoPictureArea), where it says one of it.
 func writePackagedInfo(w http.ResponseWriter, p *pkgDir, mf *pkgmanifest.Manifest, caps Caps, q string, area *catalog.PictureArea) {
-	video := pkgmanifest.VideoRendition{}
-	if len(mf.Renditions.Video) > 0 {
-		video = mf.Renditions.Video[0]
-	}
+	video := firstWithin(mf, caps)
 	var qualities []map[string]any
 	audioTracks, audioCodec := packagedAudioTracks(mf.Renditions.Audio), "aac"
 	if master, err := readPackagedMaster(p); err == nil {

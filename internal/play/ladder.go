@@ -205,9 +205,10 @@ func videoFamilyOK(family string, caps Caps) bool {
 	return false
 }
 
-// rungPlayable: the client decodes the rung's codec at its height.
+// rungPlayable: the client decodes the rung's codec at its height, and the
+// rung is within the limit it is held to.
 func rungPlayable(r ladderRung, caps Caps) bool {
-	if !videoFamilyOK(r.family, caps) {
+	if !videoFamilyOK(r.family, caps) || !caps.fits(r.width, r.height) {
 		return false
 	}
 	maxH := caps.VideoMaxHeight[r.family]
@@ -320,6 +321,11 @@ func renditionID(a pkgmanifest.AudioRendition) string {
 // for quality q, is served (see the top of this file). twins pairs the 5.1
 // companions with their stereo renditions (twinsOf; nil: by language).
 func serveLadder(body string, caps Caps, q string, twins audioTwins) servedLadder {
+	// What is over the limit goes first: nothing below, not even a master
+	// served as packaged, has it then.
+	if caps.Limit > 0 {
+		body = withoutTaller(body, caps)
+	}
 	m := parseMaster(body)
 	rungs := m.rungs()
 	if len(rungs) <= 1 && len(m.audioGroups()) <= 1 {

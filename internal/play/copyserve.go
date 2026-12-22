@@ -75,6 +75,10 @@ func (h *HLSHandler) planOnTheFly(ctx context.Context, src *source, caps Caps, q
 		}
 		return onTheFlyPlan{mode: "transcode", reason: what + "."}
 	}
+	// An original over the limit is never played as it is (limit.go).
+	if !caps.fits(p.Width, p.Height) {
+		return onTheFlyPlan{mode: "transcode", reason: encodeReason("the file is above the highest quality", audio)}
+	}
 	sp := planStreams(p, caps)
 	if !sp.videoCopy {
 		return onTheFlyPlan{mode: "transcode", reason: encodeReason(sp.videoWhy, audio)}
@@ -437,6 +441,10 @@ func (h *HLSHandler) copyRequest(w http.ResponseWriter, r *http.Request) (*sourc
 	}
 	if src.fromPackage() {
 		http.Error(w, "stream copy needs the original", http.StatusNotFound)
+		return nil, nil, false
+	}
+	if !capsOf(r).fits(src.probe.Width, src.probe.Height) {
+		refuseTaller(w)
 		return nil, nil, false
 	}
 	// A session begun before its title failed goes on as long as its

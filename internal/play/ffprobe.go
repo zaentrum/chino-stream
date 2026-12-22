@@ -63,6 +63,10 @@ type Caps struct {
 	// Given says the client sent caps; DefaultCaps, for one that did not, has
 	// no video taller than 1080p copied to it (copyplan.go).
 	Given bool
+	// Limit is the highest quality the request is held to (capsOf), a height
+	// a quality is named by; 0 for none. Not a decoder's ceiling: it is
+	// compared with a rendition's named height (fits).
+	Limit int
 }
 
 // MaxVideoHeight returns the tallest frame height the device can HW-
@@ -70,13 +74,17 @@ type Caps struct {
 // value in VideoMaxHeight. Returns 0 when no ceiling is set (no cap):
 // either the map is nil/empty or every entry is 0. Used as the upper
 // bound on transcode OUTPUT height so the source-resolution "high" rung
-// can't re-serve a 4K frame the device still can't HW-decode.
+// can't re-serve a 4K frame the device still can't HW-decode. A request
+// held to a highest quality (Limit) has no taller frame encoded either.
 func (c Caps) MaxVideoHeight() int {
 	max := 0
 	for _, h := range c.VideoMaxHeight {
 		if h > max {
 			max = h
 		}
+	}
+	if c.Limit > 0 && (max == 0 || c.Limit < max) {
+		return c.Limit
 	}
 	return max
 }
