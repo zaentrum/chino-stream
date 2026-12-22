@@ -1,10 +1,16 @@
 package play
 
 import (
+	"errors"
+	"io/fs"
+	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 )
 
 // mediaRoots are the folders MEDIA_ROOT names, separated as the live worker's
@@ -46,7 +52,8 @@ func underMediaRoot(value, path string) (file string, ok bool) {
 // folders roots, and whether it does. With links, it has to lie in one of them
 // again, the same or another, once every link of it is followed, and the file
 // is the one they lead to. A file that is not there is answered by its path:
-// to open it says so.
+// to open it says so. One whose links cannot be followed for any other reason
+// is refused.
 func heldTo(clean string, roots []string, links bool) (file string, ok bool) {
 	if !underAny(clean, roots) {
 		return clean, false
@@ -55,8 +62,11 @@ func heldTo(clean string, roots []string, links bool) (file string, ok bool) {
 		return clean, true
 	}
 	real, err := filepath.EvalSymlinks(clean)
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) {
 		return clean, true
+	}
+	if err != nil {
+		return clean, false
 	}
 	return real, underAnyResolved(clean, real, roots)
 }
@@ -90,6 +100,52 @@ func underAnyResolved(written, real string, roots []string) bool {
 		}
 	}
 	return slices.ContainsFunc(others, holds)
+}
+
+const (
+	// warnAgain is how long a title warned about stays unwarned.
+	warnAgain = 5 * time.Minute
+	// warnTitles bounds the titles remembered as warned about.
+	warnTitles = 1024
+)
+
+// titleWarnings warns about a title at most once in warnAgain: a session asks
+// for its source with every segment.
+type titleWarnings struct {
+	now func() time.Time // nil: time.Now (tests set it)
+
+	mu   sync.Mutex
+	last map[string]time.Time // when each title was warned about
+}
+
+// outsideWarnings is every handler's, so a title is warned about once
+// whichever route plays it.
+var outsideWarnings = &titleWarnings{}
+
+// outside warns that the item itemID plays from its package because its
+// original, at path, is outside the media roots. With warnTitles titles warned
+// about lately another one is left out.
+func (t *titleWarnings) outside(itemID, path, roots string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	if t.now != nil {
+		now = t.now()
+	}
+	if at, ok := t.last[itemID]; ok && now.Sub(at) < warnAgain {
+		return
+	}
+	if len(t.last) >= warnTitles {
+		maps.DeleteFunc(t.last, func(_ string, at time.Time) bool { return now.Sub(at) >= warnAgain })
+		if len(t.last) >= warnTitles {
+			return
+		}
+	}
+	if t.last == nil {
+		t.last = map[string]time.Time{}
+	}
+	t.last[itemID] = now
+	log.Printf("warning: item %s plays from its package: its original %q is outside the media roots %q (MEDIA_ROOT)", itemID, path, roots)
 }
 
 // followRoot follows a root's links: it reads the root's volume, so one that

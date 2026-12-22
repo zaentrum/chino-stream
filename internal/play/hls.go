@@ -278,6 +278,9 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 	src, notPlayable := packageSource(ctx, h.Packages, itemID, pin)
 	switch {
 	case src != nil:
+		if outside {
+			outsideWarnings.outside(itemID, path, h.MediaRoot)
+		}
 		return src, nil
 	case notPlayable && !outside:
 		return nil, errNotPlayable

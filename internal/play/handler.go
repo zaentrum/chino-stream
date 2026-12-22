@@ -429,7 +429,7 @@ func (h *Handler) EmbeddedSubtitle(w http.ResponseWriter, r *http.Request) {
 	}
 	clean, ok := underMediaRoot(h.MediaRoot, path)
 	if !ok {
-		h.outsideRoots(w, r, itemID, fromPackage)
+		h.outsideRoots(w, r, itemID, path, fromPackage)
 		return
 	}
 	if _, err := os.Stat(clean); err != nil {
@@ -686,13 +686,15 @@ func (h *Handler) noOriginal(w http.ResponseWriter, r *http.Request, itemID stri
 	return true
 }
 
-// outsideRoots answers a request whose original lies outside the media roots,
-// which is never opened: with serve, from the item's package, as for a missing
-// original (noOriginal); with no package to play, with the error that names
+// outsideRoots answers a request whose original, at path, lies outside the
+// media roots, which is never opened: with serve, from the item's package, as
+// for a missing original (noOriginal), and a warning in the log
+// (outsideWarnings); with no package to play, with the error that names
 // MEDIA_ROOT - the original is not retired, so errNotPlayable would not be
 // true of it.
-func (h *Handler) outsideRoots(w http.ResponseWriter, r *http.Request, itemID string, serve func(*source)) {
+func (h *Handler) outsideRoots(w http.ResponseWriter, r *http.Request, itemID, path string, serve func(*source)) {
 	if src, _ := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v")); src != nil {
+		outsideWarnings.outside(itemID, path, h.MediaRoot)
 		serve(src)
 		return
 	}
@@ -786,7 +788,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	}
 	clean, ok := underMediaRoot(h.MediaRoot, path)
 	if !ok {
-		h.outsideRoots(w, r, itemID, fromPackage)
+		h.outsideRoots(w, r, itemID, path, fromPackage)
 		return
 	}
 
