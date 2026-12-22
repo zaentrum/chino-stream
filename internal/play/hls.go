@@ -51,7 +51,9 @@ type HLSHandler struct {
 	Catalog *catalog.Client
 	// Packages says where an item's package is (resolve.go); nil: none is,
 	// everything plays on the fly.
-	Packages        *Resolver
+	Packages *Resolver
+	// MediaRoot is MEDIA_ROOT: the folder, or the folders separated by a
+	// colon, an original may lie in (roots.go).
 	MediaRoot       string
 	FFmpegBin       string
 	FFprobeBin      string
@@ -246,8 +248,8 @@ const probeCacheTTL = 5 * time.Minute
 func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin string) (*source, error) {
 	path, err := h.Catalog.PrimaryAssetPath(ctx, itemID, bearer)
 	if err == nil {
-		clean := filepath.Clean(path)
-		if h.MediaRoot != "" && !strings.HasPrefix(clean, filepath.Clean(h.MediaRoot)+string(os.PathSeparator)) {
+		clean, ok := underMediaRoot(h.MediaRoot, path)
+		if !ok {
 			// Name both sides. This message was the only symptom of a
 			// misconfiguration that made playback impossible for every asset, and
 			// it said neither which path nor which root.

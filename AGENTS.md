@@ -58,7 +58,7 @@ It listens on `LISTEN_ADDR` (`:8080`) and asks katalog-api
 (`KATALOG_API_BASE_URL`) where each title is; its default is an in-cluster
 address of one namespace, so a run anywhere else sets it, as above. A file
 katalog-api names
-outside `MEDIA_ROOT`, as mounted on this machine, is refused. `HLS_CACHE_DIR`
+outside `MEDIA_ROOT` (one folder, or several separated by a colon), as mounted on this machine, is refused. `HLS_CACHE_DIR`
 keeps the segments made on the fly. `AUTH_ENABLED=false` lets every request
 through; with it on, a request carries a bearer of `OIDC_ISSUER` for
 `OIDC_AUDIENCE`, or chino-api's stream token, signed with

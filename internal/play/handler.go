@@ -154,7 +154,8 @@ func (h *Handler) SidecarSubtitle(w http.ResponseWriter, r *http.Request) {
 	// files next to an original (sources/<id>/) and the arrivals — or in the
 	// package store a deployment whose media root is still its old media/
 	// folder serves its packages' subtitles from.
-	if !h.servable(clean) {
+	clean, ok := h.servable(clean)
+	if !ok {
 		http.Error(w, "subtitle path outside allowed roots", http.StatusForbidden)
 		return
 	}
@@ -355,21 +356,15 @@ func (h *Handler) packageFile(ctx context.Context, itemID, path, sub string) (st
 // servableResolved is servable of a path whose links are followed, each root
 // with its own followed too.
 func (h *Handler) servableResolved(real string) bool {
-	for _, root := range []string{legacyPackageStore, h.MediaRoot} {
-		if root == "" {
-			continue
-		}
-		if r, err := filepath.EvalSymlinks(root); err == nil && underRoot(real, r) {
-			return true
-		}
-	}
-	return false
+	return underAnyResolved(real, append([]string{legacyPackageStore}, mediaRoots(h.MediaRoot)...))
 }
 
-// servable reports whether a clean path is one a subtitle of a package is
-// served from: under the media root, or in the package store.
-func (h *Handler) servable(clean string) bool {
-	return underRoot(clean, legacyPackageStore) || (h.MediaRoot != "" && underRoot(clean, h.MediaRoot))
+// servable is the file to open for a clean path a subtitle of a package is
+// served from, under a media root or in the package store, and whether it is
+// one. Its links are followed where there are several media roots (roots.go).
+func (h *Handler) servable(clean string) (file string, ok bool) {
+	roots := mediaRoots(h.MediaRoot)
+	return heldTo(clean, append([]string{legacyPackageStore}, roots...), len(roots) > 1)
 }
 
 // legacyPackageStore is the package store of the packages from before the
@@ -432,8 +427,8 @@ func (h *Handler) EmbeddedSubtitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "db: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	clean := filepath.Clean(path)
-	if h.MediaRoot != "" && !strings.HasPrefix(clean, filepath.Clean(h.MediaRoot)+string(os.PathSeparator)) {
+	clean, ok := underMediaRoot(h.MediaRoot, path)
+	if !ok {
 		// A server-side misconfiguration, not a client error: the asset is
 		// registered at a path the stream service was not told to serve from.
 		// Returning 403 made it read as a permissions problem and sent people
@@ -776,8 +771,8 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "db: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	clean := filepath.Clean(path)
-	if h.MediaRoot != "" && !strings.HasPrefix(clean, filepath.Clean(h.MediaRoot)+string(os.PathSeparator)) {
+	clean, ok := underMediaRoot(h.MediaRoot, path)
+	if !ok {
 		// A server-side misconfiguration, not a client error: the asset is
 		// registered at a path the stream service was not told to serve from.
 		// Returning 403 made it read as a permissions problem and sent people
@@ -812,7 +807,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	// "Original" where it plays the original as it is, as its master names
 	// it - the stream copy a client steps down from and back up to.
 	highOriginal := q != "" && q != "high" && planner.playsOriginal(src, planner.planOnTheFly(r.Context(), src, infoCaps, "high"))
-	planner.writeSourceInfo(w, filepath.Base(clean), &probe, plan.mode, plan.reason, nil, infoCaps.MaxVideoHeight(), highOriginal, area)
+	planner.writeSourceInfo(w, filepath.Base(filepath.Clean(path)), &probe, plan.mode, plan.reason, nil, infoCaps.MaxVideoHeight(), highOriginal, area)
 }
 
 // writePackageSourceInfo answers /play/info for the package src played on
