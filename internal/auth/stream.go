@@ -96,6 +96,9 @@ type Pass struct {
 	User string
 	Item string
 	Held bool
+	// MaxHeight is the highest quality its height mark holds it to
+	// (height.go), 0 for none.
+	MaxHeight int
 }
 
 // MayServe reports whether the pass opens a route of the title itemID: any
@@ -105,14 +108,15 @@ func (p Pass) MayServe(itemID string) bool {
 	return !p.Held || p.Item != "" && p.Item == itemID
 }
 
-// VerifyPass is Verify with the item mark the pass's user part carries.
+// VerifyPass is Verify with the item and height marks the pass's user part
+// carries.
 func (s *Signer) VerifyPass(token string) (Pass, error) {
 	user, err := s.Verify(token)
 	if err != nil {
 		return Pass{}, err
 	}
 	item, held := itemOf(user)
-	return Pass{User: user, Item: item, Held: held}, nil
+	return Pass{User: user, Item: item, Held: held, MaxHeight: markedHeight(user)}, nil
 }
 
 // itemOf is the title the item mark of the user part user names, and

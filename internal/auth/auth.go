@@ -65,11 +65,13 @@ func New(ctx context.Context, issuer, audience string, enabled bool) (*Verifier,
 // across OIDC silent-renew cycles without renegotiating the proxy
 // connection (which would kill the in-flight ffmpeg transcode). A request
 // let through by a pass carries it in its context (PassOf), with the
-// title its item mark holds it to.
+// title its item mark holds it to. A request held to a highest quality — by
+// its pass's height mark, its bearer's claim or its own max_height — reaches
+// the handlers with that one limit in its query (heldToHeight, MaxHeight).
 func (v *Verifier) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !v.enabled {
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, heldToHeight(r, 0))
 			return
 		}
 		if v.signer != nil {
@@ -84,12 +86,12 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 					http.Error(w, "invalid stream pass", http.StatusUnauthorized)
 					return
 				}
-				next.ServeHTTP(w, withoutCredentials(r.WithContext(withPass(r.Context(), p))))
+				next.ServeHTTP(w, withoutCredentials(heldToHeight(r.WithContext(withPass(r.Context(), p)), p.MaxHeight)))
 				return
 			}
 			if s := r.URL.Query().Get("stream"); s != "" {
 				if p, err := v.signer.VerifyPass(s); err == nil {
-					next.ServeHTTP(w, r.WithContext(withPass(r.Context(), p)))
+					next.ServeHTTP(w, heldToHeight(r.WithContext(withPass(r.Context(), p)), p.MaxHeight))
 					return
 				}
 				// Invalid / expired — fall through to bearer.
@@ -109,8 +111,7 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 			http.Error(w, "missing audience "+v.audience, http.StatusForbidden)
 			return
 		}
-		_ = idt
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, heldToHeight(r, claimedHeight(idt)))
 	})
 }
 
