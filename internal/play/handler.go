@@ -750,7 +750,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 		infoCaps = infoCaps.of(p, mf)
 		if packagedPlayableBy(mf, infoCaps) {
 			if mf != nil {
-				writePackagedInfo(w, p, mf, infoCaps, r.URL.Query().Get("q"), answer.PictureArea)
+				writePackagedInfo(w, p, mf, infoCaps, r.URL.Query().Get("q"), answer.PictureArea, answer.OriginalLanguage)
 				return
 			}
 			// Manifest unreadable — fall through to the source-side probe
@@ -765,6 +765,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	// it is cached; none when it could not say - of the frame played there:
 	// the package's top rendition, or the original's.
 	area := answer.PictureArea
+	original := answer.OriginalLanguage
 
 	planner := h.HLS
 	if planner == nil {
@@ -772,7 +773,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	}
 	// No original to read: the package, transcoded on the fly.
 	fromPackage := func(src *source) {
-		planner.writePackageSourceInfo(w, r, src, infoCaps, area)
+		planner.writePackageSourceInfo(w, r, src, infoCaps, area, original)
 	}
 	path, err := h.Catalog.PrimaryAssetPath(r.Context(), itemID, bearerFrom(r))
 	if err != nil {
@@ -817,7 +818,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	// "Original" where it plays the original as it is, as its master names
 	// it - the stream copy a client steps down from and back up to.
 	highOriginal := q != "" && q != "high" && planner.playsOriginal(src, planner.planOnTheFly(r.Context(), src, infoCaps, "high"))
-	planner.writeSourceInfo(w, filepath.Base(filepath.Clean(path)), &probe, plan.mode, plan.reason, nil, infoCaps.MaxVideoHeight(), highOriginal, area)
+	planner.writeSourceInfo(w, filepath.Base(filepath.Clean(path)), &probe, plan.mode, plan.reason, nil, infoCaps.MaxVideoHeight(), highOriginal, area, original)
 }
 
 // writePackageSourceInfo answers /play/info for the package src played on
@@ -825,7 +826,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 // master it is served (planOnTheFly, the request's q), the package's title,
 // its audio tracks as that master serves them, and pictureArea of
 // katalog-api's area for the frame transcoded, the package's top rendition.
-func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Request, src *source, caps Caps, area *catalog.PictureArea) {
+func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Request, src *source, caps Caps, area *catalog.PictureArea, original string) {
 	plan := h.planOnTheFly(r.Context(), src, caps, r.URL.Query().Get("q"))
 	title := src.mf.Title
 	if title == "" && src.pkg.library() {
@@ -847,7 +848,7 @@ func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
-	h.writeSourceInfo(w, title, src.probe, plan.mode, plan.reason, audio, caps.MaxVideoHeight(), false, area)
+	h.writeSourceInfo(w, title, src.probe, plan.mode, plan.reason, audio, caps.MaxVideoHeight(), false, area, original)
 }
 
 // writeSourceInfo answers /play/info for an on-the-fly source: its file
@@ -862,8 +863,9 @@ func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Reque
 // (playsOriginal), whatever rung was asked for. The live worker and the
 // encoder are those of this pipeline, which plays the session. pictureArea
 // is katalog-api's picture area (area) as fractions of the source's frame,
-// whose shape every rung keeps (infoPictureArea).
-func (h *HLSHandler) writeSourceInfo(w http.ResponseWriter, filename string, probe *Probe, mode, reason string, audio []map[string]any, maxHeight int, highOriginal bool, area *catalog.PictureArea) {
+// whose shape every rung keeps (infoPictureArea). original is the language
+// the title was made in: its audio tracks are marked (markOriginal).
+func (h *HLSHandler) writeSourceInfo(w http.ResponseWriter, filename string, probe *Probe, mode, reason string, audio []map[string]any, maxHeight int, highOriginal bool, area *catalog.PictureArea, original string) {
 	// Surface the available quality rungs so the client can render a
 	// picker, each named by the frame it encodes for this source and
 	// client (onTheFlyQualities), as its master names its variant.
@@ -888,6 +890,7 @@ func (h *HLSHandler) writeSourceInfo(w http.ResponseWriter, filename string, pro
 	} else {
 		audioCodec = startCodec(audio)
 	}
+	markOriginal(audio, original)
 	info := map[string]any{
 		"filename":        filename,
 		"container":       probe.Container,

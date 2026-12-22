@@ -115,6 +115,9 @@ func wirePlayback(a catalog.Playback) map[string]any {
 	if a.PictureArea != nil {
 		out["pictureArea"] = a.PictureArea
 	}
+	if a.OriginalLanguage != "" {
+		out["originalLanguage"] = a.OriginalLanguage
+	}
 	return out
 }
 

@@ -1559,8 +1559,9 @@ func recordTitle(path string) (string, int) {
 // rendition, as before — and default_quality is "auto": the client's
 // ladder, adaptive. Clients put the name they pick in ?q=. pictureArea is
 // katalog-api's picture area of the title (area) as fractions of that
-// rung's frame (infoPictureArea), where it says one of it.
-func writePackagedInfo(w http.ResponseWriter, p *pkgDir, mf *pkgmanifest.Manifest, caps Caps, q string, area *catalog.PictureArea) {
+// rung's frame (infoPictureArea), where it says one of it. original is the
+// language the title was made in: its audio tracks are marked (markOriginal).
+func writePackagedInfo(w http.ResponseWriter, p *pkgDir, mf *pkgmanifest.Manifest, caps Caps, q string, area *catalog.PictureArea, original string) {
 	video := firstWithin(mf, caps)
 	var qualities []map[string]any
 	audioTracks, audioCodec := packagedAudioTracks(mf.Renditions.Audio), "aac"
@@ -1578,6 +1579,7 @@ func writePackagedInfo(w http.ResponseWriter, p *pkgDir, mf *pkgmanifest.Manifes
 			addSurroundHints(audioTracks, served.body, mf)
 		}
 	}
+	markOriginal(audioTracks, original)
 	// v2 manifests put the title at the top level; v1 manifests had
 	// only Source.Path. Prefer Title when present; fall back to the
 	// source-path basename for legacy packages. A library version's
