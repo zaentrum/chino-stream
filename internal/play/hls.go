@@ -242,41 +242,44 @@ const probeCacheTTL = 5 * time.Minute
 // (source.go): its original — looked up as it always was (katalog-api's
 // /asset, validated against MediaRoot, probed with ffprobe, the probe
 // cached per path and mtime) — or, when there is no original to read (none,
-// retired, gone from the storage), its package, the version pin selects
-// (packageSource). errNotPlayable when katalog-api names a package that
-// cannot be read and there is no original.
+// retired, gone from the storage, outside MediaRoot), its package, the
+// version pin selects (packageSource). errNotPlayable when katalog-api names
+// a package that cannot be read and there is no original. An original outside
+// MediaRoot is never opened, and with no package to play its error says so.
 func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin string) (*source, error) {
 	path, err := h.Catalog.PrimaryAssetPath(ctx, itemID, bearer)
+	outside := false
 	if err == nil {
 		clean, ok := underMediaRoot(h.MediaRoot, path)
 		if !ok {
 			// Name both sides. This message was the only symptom of a
-			// misconfiguration that made playback impossible for every asset, and
-			// it said neither which path nor which root.
-			return nil, fmt.Errorf(
+			// misconfiguration that made playback impossible for every asset,
+			// and it said neither which path nor which root.
+			outside, err = true, fmt.Errorf(
 				"asset path %q is outside the configured media root %q — "+
 					"chino-stream cannot open it", clean, filepath.Clean(h.MediaRoot))
-		}
-		st, statErr := os.Stat(clean)
-		if statErr == nil {
-			if p, ok := lookupProbe(clean, st.ModTime()); ok {
-				return &source{key: itemID, file: clean, probe: p}, nil
+		} else {
+			st, statErr := os.Stat(clean)
+			if statErr == nil {
+				if p, ok := lookupProbe(clean, st.ModTime()); ok {
+					return &source{key: itemID, file: clean, probe: p}, nil
+				}
+				probe, err := RunFFprobe(ctx, h.FFprobeBin, clean)
+				if err != nil {
+					return nil, err
+				}
+				storeProbe(clean, st.ModTime(), probe)
+				return &source{key: itemID, file: clean, probe: &probe}, nil
 			}
-			probe, err := RunFFprobe(ctx, h.FFprobeBin, clean)
-			if err != nil {
-				return nil, err
-			}
-			storeProbe(clean, st.ModTime(), probe)
-			return &source{key: itemID, file: clean, probe: &probe}, nil
+			err = statErr
 		}
-		err = statErr
 	}
 	// No original to read: the package.
 	src, notPlayable := packageSource(ctx, h.Packages, itemID, pin)
 	switch {
 	case src != nil:
 		return src, nil
-	case notPlayable:
+	case notPlayable && !outside:
 		return nil, errNotPlayable
 	}
 	return nil, err

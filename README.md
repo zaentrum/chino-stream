@@ -813,7 +813,7 @@ All config is environment-driven (defaults in parentheses):
 |------------------------|------------------------------------------------------|
 | `LISTEN_ADDR`          | `:8080`                                              |
 | `KATALOG_API_BASE_URL` | `http://katalog-api.zaentrum.svc.cluster.local`      |
-| `MEDIA_ROOT`           | `/var/lib/katalog/media` (the library's share, `/var/lib/katalog`, in the library); several folders are separated by a colon, as `LIVE_WORKER_MEDIA_ROOTS` of the live worker, and a path must then lie in one of them once its links are followed |
+| `MEDIA_ROOT`           | `/var/lib/katalog/media` (the library's share, `/var/lib/katalog`, in the library); several folders are separated by a colon, as `LIVE_WORKER_MEDIA_ROOTS` of the live worker, and a path must then lie in one of them once its links are followed; an original outside them is never opened, and its title plays from its package if it has one |
 | `HLS_CACHE_DIR`        | `/var/cache/katalog-hls`                             |
 | `OIDC_ISSUER`          | `https://sso.example.com/realms/zaentrum`            |
 | `OIDC_AUDIENCE`        | `chino-web`                                           |

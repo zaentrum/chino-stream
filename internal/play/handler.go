@@ -429,12 +429,7 @@ func (h *Handler) EmbeddedSubtitle(w http.ResponseWriter, r *http.Request) {
 	}
 	clean, ok := underMediaRoot(h.MediaRoot, path)
 	if !ok {
-		// A server-side misconfiguration, not a client error: the asset is
-		// registered at a path the stream service was not told to serve from.
-		// Returning 403 made it read as a permissions problem and sent people
-		// looking in entirely the wrong place.
-		http.Error(w, "this file is stored outside the configured media root — "+
-			"check MEDIA_ROOT on chino-stream", http.StatusInternalServerError)
+		h.outsideRoots(w, r, itemID, fromPackage)
 		return
 	}
 	if _, err := os.Stat(clean); err != nil {
@@ -691,6 +686,24 @@ func (h *Handler) noOriginal(w http.ResponseWriter, r *http.Request, itemID stri
 	return true
 }
 
+// outsideRoots answers a request whose original lies outside the media roots,
+// which is never opened: with serve, from the item's package, as for a missing
+// original (noOriginal); with no package to play, with the error that names
+// MEDIA_ROOT - the original is not retired, so errNotPlayable would not be
+// true of it.
+func (h *Handler) outsideRoots(w http.ResponseWriter, r *http.Request, itemID string, serve func(*source)) {
+	if src, _ := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v")); src != nil {
+		serve(src)
+		return
+	}
+	// A server-side misconfiguration, not a client error: the asset is
+	// registered at a path the stream service was not told to serve from.
+	// Returning 403 made it read as a permissions problem and sent people
+	// looking in entirely the wrong place.
+	http.Error(w, "this file is stored outside the configured media root — "+
+		"check MEDIA_ROOT on chino-stream", http.StatusInternalServerError)
+}
+
 // Info returns the codec probe + dispatch decision as JSON so the player
 // can show the user why (or why not) the file is being transcoded.
 //
@@ -773,12 +786,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	}
 	clean, ok := underMediaRoot(h.MediaRoot, path)
 	if !ok {
-		// A server-side misconfiguration, not a client error: the asset is
-		// registered at a path the stream service was not told to serve from.
-		// Returning 403 made it read as a permissions problem and sent people
-		// looking in entirely the wrong place.
-		http.Error(w, "this file is stored outside the configured media root — "+
-			"check MEDIA_ROOT on chino-stream", http.StatusInternalServerError)
+		h.outsideRoots(w, r, itemID, fromPackage)
 		return
 	}
 
