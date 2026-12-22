@@ -162,6 +162,7 @@ func (h *HLSHandler) ExtraMaster(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		mf = nil
 	}
+	caps = caps.of(p, mf)
 	if mf != nil && len(mf.Renditions.Video) > 0 && !packagedPlayableBy(mf, caps) {
 		probe := packageProbe(mf)
 		src := &source{key: sourceKey("extra/"+chi.URLParam(r, "extraId"), p), pkg: p, mf: mf, probe: &probe}
@@ -201,6 +202,7 @@ func (h *HLSHandler) ExtraInfo(w http.ResponseWriter, r *http.Request) {
 		log.Printf("extra %s: its record cannot be read: %v", extraID, err)
 		mf = &pkgmanifest.Manifest{}
 	}
+	caps = caps.of(p, mf)
 	if len(mf.Renditions.Video) > 0 && !packagedPlayableBy(mf, caps) {
 		probe := packageProbe(mf)
 		src := &source{key: sourceKey("extra/"+extraID, p), pkg: p, mf: mf, probe: &probe}

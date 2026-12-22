@@ -282,13 +282,19 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 
 // requestSource is what the on-the-fly request r transcodes: under
 // /extras/{extraId}/ that extra's package (an extra keeps no original),
-// else its item's source (resolveSource, pinned by v=).
-func (h *HLSHandler) requestSource(r *http.Request) (*source, error) {
+// else its item's source (resolveSource, pinned by v=); a limited request's
+// package sized by its master where the record gives no size (sizedByMaster).
+func (h *HLSHandler) requestSource(r *http.Request) (src *source, err error) {
 	itemID := chi.URLParam(r, "itemId")
 	if extraID := chi.URLParam(r, "extraId"); extraID != "" {
-		return h.extraSource(r.Context(), itemID, extraID)
+		src, err = h.extraSource(r.Context(), itemID, extraID)
+	} else {
+		src, err = h.resolveSource(r.Context(), itemID, bearerFrom(r), r.URL.Query().Get("v"))
 	}
-	return h.resolveSource(r.Context(), itemID, bearerFrom(r), r.URL.Query().Get("v"))
+	if err == nil {
+		src.sizedByMaster(capsOf(r))
+	}
+	return src, err
 }
 
 // errExtraNotFound answers an extra there is none of to serve.
@@ -536,7 +542,7 @@ func (h *HLSHandler) playablePackage(r *http.Request, caps Caps) (*pkgDir, *pkgm
 	}
 	// A manifest that cannot be read (mf nil) is served as packaged
 	// (packagedPlayableBy).
-	if p == nil || !packagedPlayableBy(mf, caps) {
+	if p == nil || !packagedPlayableBy(mf, caps.of(p, mf)) {
 		return nil, nil
 	}
 	return p, mf
@@ -589,6 +595,10 @@ func (h *HLSHandler) Master(w http.ResponseWriter, r *http.Request) {
 // at. A package's master pins the session to the version read (pinnedQuery),
 // as a packaged master does.
 func (h *HLSHandler) serveOnTheFlyMaster(w http.ResponseWriter, r *http.Request, src *source, caps Caps) {
+	src.sizedByMaster(caps)
+	if !encodesWithin(w, r, src) {
+		return
+	}
 	probe := src.probe
 	// Dispatch matrix:
 	//
@@ -613,6 +623,9 @@ func (h *HLSHandler) serveOnTheFlyMaster(w http.ResponseWriter, r *http.Request,
 	//   - a keyframe index for MKV/WebM: buildPassPlan's ffprobe
 	//     fallback reads the whole file, minutes for a large remux on NFS.
 	// Until then DecideWith's reason says what happens.
+	//
+	// A limited request is offered nothing of a source of no known size
+	// (limit.go): every rendition of it would be refused.
 	//
 	// Client signals what it can decode via ?caps=avc,hvc,aacmc,... so
 	// the first pick is right the first time (no circuit-breaker round

@@ -97,11 +97,14 @@ func packagedError(w http.ResponseWriter, err error) {
 // Returns true when the manifest could not be read (mf nil) so we don't
 // 404 the player just because we couldn't introspect renditions.
 func packagedPlayableBy(mf *pkgmanifest.Manifest, caps Caps) bool {
+	if caps.nothingLeft { // the limit leaves its master no variant
+		return false
+	}
 	if mf == nil || len(mf.Renditions.Video) == 0 {
 		return true
 	}
 	for _, v := range mf.Renditions.Video {
-		if !caps.fits(v.Width, v.Height) {
+		if !caps.fitsRung(videoRenditionID(v), v.Width, v.Height) {
 			continue
 		}
 		fam := codecFamily(v.Codec)
@@ -331,7 +334,7 @@ func recordVariant(mf *pkgmanifest.Manifest) string {
 // bytes no player asked for — and no segments without t, since the player
 // may start anywhere (a resume, a Zap card's midpoint).
 func (h *HLSHandler) servePackagedMaster(w http.ResponseWriter, r *http.Request, p *pkgDir, mf *pkgmanifest.Manifest) {
-	caps := capsOf(r)
+	caps := capsOf(r).of(p, mf)
 	q := r.URL.Query().Get("q")
 	// An older shaka didn't emit VIDEO-RANGE, so a packaged HDR HEVC
 	// rendition is mis-signalled as SDR and HDR displays never engage HDR
@@ -1032,6 +1035,7 @@ func (h *HLSHandler) warmPackaged(p *pkgDir, mf *pkgmanifest.Manifest, caps Caps
 			log.Printf("warmPackaged %s panic: %v", p.dir, rec)
 		}
 	}()
+	caps = caps.of(p, mf)
 	if !packagedPlayableBy(mf, caps) {
 		return
 	}

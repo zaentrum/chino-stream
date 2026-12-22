@@ -208,7 +208,7 @@ func videoFamilyOK(family string, caps Caps) bool {
 // rungPlayable: the client decodes the rung's codec at its height, and the
 // rung is within the limit it is held to.
 func rungPlayable(r ladderRung, caps Caps) bool {
-	if !videoFamilyOK(r.family, caps) || !caps.fits(r.width, r.height) {
+	if !videoFamilyOK(r.family, caps) || !caps.fitsRung(r.id, r.width, r.height) {
 		return false
 	}
 	maxH := caps.VideoMaxHeight[r.family]

@@ -737,6 +737,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	infoCaps := capsOf(r)
 	p, mf, answer, err := h.Packages.itemPackageManifest(r.Context(), itemID, "")
 	if p != nil {
+		infoCaps = infoCaps.of(p, mf)
 		if packagedPlayableBy(mf, infoCaps) {
 			if mf != nil {
 				writePackagedInfo(w, p, mf, infoCaps, r.URL.Query().Get("q"), answer.PictureArea)

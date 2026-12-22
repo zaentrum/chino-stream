@@ -211,13 +211,19 @@ A rendition is over the limit by the height its quality is named by
 ([Quality names](#quality-names)): a 1920×800 film is 1080p, a 3840×1606 one
 2160p. A rendition or a file of no known size is over every limit.
 
+A package's rendition is decided once, for its master, `/info`, playback and
+files alike, by the frame its record gives it and the one its master does: it
+is over the limit when either frame is, or when neither gives a size. Where a
+record gives no size, the package is played on the fly at the size its master
+gives.
+
 | What | Held to the limit |
 |------|-------------------|
 | packaged master, extras' too | no variant or I-frame playlist of a taller rung; a `q` naming one plays the ladder |
 | `/info`, extras' too | no taller rung in `qualities`; `width`, `height` and `video_codec` of a packaged title are of a rung within it |
-| a package with no rung within it | plays on the fly |
+| a package with no rung within it, or whose master would have none left | plays on the fly |
 | `{vN}/playlist.m3u8`, `iframes.m3u8`, `init.mp4`, `seg-{n}.m4s` of a taller rung | 403 |
-| the transcode ladder (`high`, `medium`, `low`) | encodes within it; 403 where the source's size is not known |
+| the transcode ladder (`high`, `medium`, `low`) and its master | encodes within it; 403 where the source's size is not known |
 | an original over it | never copied: the master sends to the ladder, `copy/`, `video/` and `audiocopy{n}/` answer 403 |
 
 Audio renditions, subtitles and the seek bar's pictures (320×180) are not

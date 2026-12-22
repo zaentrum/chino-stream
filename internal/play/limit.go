@@ -3,6 +3,7 @@ package play
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/zaentrum/chino-stream/internal/auth"
@@ -14,10 +15,14 @@ import (
 // 1920x800 film is 1080p. The client counts as one that decodes nothing
 // taller:
 //
+//   - a package's renditions are decided once (of, overLimit), for its master,
+//     /info, playback and files alike: by the frame the record gives one and
+//     the one its master does, either being over, one neither gives over too;
 //   - a package's master and /info leave the taller rungs out, and a q that
 //     names one plays the ladder (serveLadder, rungPlayable);
-//   - a package with no rung within the limit plays on the fly
-//     (packagedPlayableBy);
+//   - a package with no rung within the limit, or a master with none left,
+//     plays on the fly (packagedPlayableBy), at the size its master gives
+//     where its record gives none (sizedByMaster);
 //   - a playlist, I-frame playlist, init or segment of a taller rung answers
 //     403 by its own address (tallRendition);
 //   - an original taller than the limit is encoded within it, never copied
@@ -44,6 +49,83 @@ func (c Caps) fits(w, h int) bool {
 	return p > 0 && p <= c.Limit
 }
 
+// of are the caps for the package p, mf its record (nil when it cannot be
+// read): a limited request has every rendition of it decided (overLimit), and
+// knows when its master has none left. Without a limit they are as they were.
+func (c Caps) of(p *pkgDir, mf *pkgmanifest.Manifest) Caps {
+	if c.Limit <= 0 || p == nil {
+		return c
+	}
+	var master *hlsMaster
+	if body, err := readPackagedMaster(p); err == nil {
+		master = parseMaster(body)
+	}
+	c.over = overLimit(mf, master, c)
+	c.nothingLeft = master != nil && len(master.variants) > 0 &&
+		!slices.ContainsFunc(master.variants, func(v masterVariant) bool { return !c.over[v.rung] })
+	return c
+}
+
+// overLimit is, per video rendition the record mf or the master of a package
+// names (either may be nil), whether it is over the limit of caps: either
+// gives it a frame over it, or neither gives it a size.
+func overLimit(mf *pkgmanifest.Manifest, master *hlsMaster, caps Caps) map[string]bool {
+	over, sized := map[string]bool{}, map[string]bool{}
+	frame := func(id string, w, h int) {
+		over[id] = over[id] || h > 0 && !caps.fits(w, h)
+		sized[id] = sized[id] || h > 0
+	}
+	if mf != nil {
+		for _, v := range mf.Renditions.Video {
+			frame(videoRenditionID(v), v.Width, v.Height)
+		}
+	}
+	if master != nil {
+		for _, v := range master.variants {
+			frame(v.rung, v.width, v.height)
+		}
+	}
+	for id := range over {
+		over[id] = over[id] || !sized[id]
+	}
+	return over
+}
+
+// fitsRung is fits for the rendition id of the package the caps are of, w×h
+// the frame at hand: within the limit when the package's decision (of) and
+// that frame both say so; without a decision, by the frame.
+func (c Caps) fitsRung(id string, w, h int) bool {
+	over, decided := c.over[id]
+	if !decided {
+		return c.fits(w, h)
+	}
+	return !over && (h <= 0 || c.fits(w, h))
+}
+
+// sizedByMaster gives the package source s of a limited request the size its
+// master gives the rendition read, where the record gives none, so that what
+// it is offered is encoded within the limit. Its transcode is kept under a
+// key of its own: what was made of the package unscaled, for a request with
+// no limit, is not served as its.
+func (s *source) sizedByMaster(caps Caps) {
+	if caps.Limit <= 0 || !s.fromPackage() || s.probe.Width > 0 && s.probe.Height > 0 || len(s.mf.Renditions.Video) == 0 {
+		return
+	}
+	body, err := readPackagedMaster(s.pkg)
+	if err != nil {
+		return
+	}
+	read := videoRenditionID(s.mf.Renditions.Video[0])
+	for _, v := range parseMaster(body).variants {
+		if v.rung == read && v.width > 0 && v.height > 0 {
+			probe := *s.probe
+			probe.Width, probe.Height = v.width, v.height
+			s.probe, s.key = &probe, s.key+"+sized"
+			return
+		}
+	}
+}
+
 // refuseTaller is the answer to a request for a picture over its limit.
 func refuseTaller(w http.ResponseWriter) {
 	http.Error(w, "above the highest quality", http.StatusForbidden)
@@ -56,7 +138,7 @@ func withoutTaller(body string, caps Caps) string {
 	drop := make([]bool, len(m.lines))
 	kept := map[string]bool{}
 	for _, v := range m.variants {
-		if caps.fits(v.width, v.height) {
+		if caps.fitsRung(v.rung, v.width, v.height) {
 			kept[v.rung] = true
 			continue
 		}
@@ -72,37 +154,19 @@ func withoutTaller(body string, caps Caps) string {
 }
 
 // tallRendition reports whether the rendition rend of the package p is a
-// video rendition over the limit of caps: by the frame its record gives it
-// and the one its master does, and one neither gives a size. A rendition is
-// video by either naming it so, or by its id, vN; audio and subtitles never
-// are over a limit.
+// video rendition over the limit of caps (overLimit). A rendition is video by
+// the record or the master naming it so, or by its id, vN: one neither names
+// has no size. Audio and subtitles never are over a limit.
 func tallRendition(p *pkgDir, rend string, caps Caps) bool {
 	if caps.Limit <= 0 {
 		return false
 	}
-	video, sized, over := strings.HasPrefix(rend, "v"), false, false
-	frame := func(w, h int) {
-		video = true
-		if h > 0 {
-			sized = true
-			over = over || !caps.fits(w, h)
-		}
+	mf, err := readPkgManifest(p)
+	if err != nil {
+		mf = nil
 	}
-	if mf, err := readPkgManifest(p); err == nil {
-		for _, v := range mf.Renditions.Video {
-			if videoRenditionID(v) == rend {
-				frame(v.Width, v.Height)
-			}
-		}
-	}
-	if master, err := readPackagedMaster(p); err == nil {
-		for _, v := range parseMaster(master).variants {
-			if v.rung == rend {
-				frame(v.width, v.height)
-			}
-		}
-	}
-	return video && (over || !sized)
+	over, video := caps.of(p, mf).over[rend]
+	return over || !video && strings.HasPrefix(rend, "v")
 }
 
 // encodesWithin reports whether the transcode of src is within the limit r is
@@ -129,7 +193,7 @@ func tallFile(p *pkgDir, caps Caps, rel []string) bool {
 // the zero rendition when there is none.
 func firstWithin(mf *pkgmanifest.Manifest, caps Caps) pkgmanifest.VideoRendition {
 	for _, v := range mf.Renditions.Video {
-		if caps.fits(v.Width, v.Height) {
+		if caps.fitsRung(videoRenditionID(v), v.Width, v.Height) {
 			return v
 		}
 	}

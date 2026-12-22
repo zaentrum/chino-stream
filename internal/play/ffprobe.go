@@ -67,6 +67,11 @@ type Caps struct {
 	// a quality is named by; 0 for none. Not a decoder's ceiling: it is
 	// compared with a rendition's named height (fits).
 	Limit int
+	// over says, per video rendition of the package served, whether it is
+	// over Limit; nothingLeft that the package's master then has no variant
+	// left. Both set by of, neither without a limit.
+	over        map[string]bool
+	nothingLeft bool
 }
 
 // MaxVideoHeight returns the tallest frame height the device can HW-
