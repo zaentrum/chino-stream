@@ -18,7 +18,7 @@ never works a path out itself ([below](#where-a-title-plays-from)).
 cmd/chino-stream/main.go        # entrypoint, env config, chi router wiring
 internal/http/router.go         # routes: /healthz, /readyz, /metrics, /api/play/*
 internal/http/held.go           # every route's class: what a pass held to one title opens
-internal/auth/                  # OIDC bearer verification + stream pass checks (header, item mark)
+internal/auth/                  # OIDC bearer verification + stream pass checks (header, item mark, highest quality)
 internal/catalog/client.go      # thin HTTP client to the catalog API
 internal/mkv/                   # Matroska: header, tracks, Cues and blocks by byte range
 internal/streamcopy/            # an original's tracks copied into CMAF: its index, its segments
@@ -27,6 +27,7 @@ internal/play/                  # playback core
   packaged.go                   #   pre-packaged CMAF byte-range serving
   ladder.go                     #   a packaged master as each client is served it
   extras.go                     #   a title's extras (trailers, …), packaged apart from it
+  limit.go                      #   no picture taller than the request's highest quality
   passthrough.go                #   direct-play passthrough
   hls.go / transcode.go         #   on-demand HLS + ffmpeg/NVENC encoder args
   source.go                     #   what on-the-fly reads: the original, else the package
@@ -121,8 +122,8 @@ seconds>) "." base64url(HMAC-SHA256)`, signed with `STREAM_SIGNING_KEY`. The
 user part is an account's id and then chino-api's marks, each a `;`, a name,
 `=` and a value without a `;`: `;libraries=`, `;max_height=`,
 `;max_rating=`, and `;cast=<session id>` on a cast session's pass. This
-service checks the signature and the expiry, and reads one mark: the item
-mark.
+service checks the signature and the expiry, and reads two marks: the item
+mark, and the height mark ([Highest quality](#highest-quality)).
 
 **In the header.** A request brings its pass in `?stream=<pass>` or in
 `Authorization: Stream <pass>` (the scheme in any case, as every HTTP
@@ -185,6 +186,48 @@ there: each media request of the session is refused upstream (401), and the
 TV is answered 502 until this service has rolled. This service still reads a
 pass in `?stream=` as before, so a chino-api from before keeps working
 beside a newer chino-stream.
+
+## Highest quality
+
+A person's highest quality is one of 480, 720, 1080 and 2160
+([what a person may do](https://github.com/zaentrum/zaentrum/blob/main/spec/portal/people.md#rights)).
+A request is held to it by any of three things, and by the strictest of them:
+
+- the claim `max_height` of its bearer;
+- the mark `;max_height=` of its stream pass, in `?stream=` or in the header;
+  the mark is inside what is signed, so a client cannot leave it out;
+- the query parameter `max_height`, which chino-api puts on the requests it
+  proxies. A client can only lower its limit with it.
+
+A value that is none of the four is not "no limit": it counts as 480. No
+claim, no mark and no parameter limit nothing. The handlers get one
+`max_height` in the query, the limit, so a playlist's URIs carry it and a
+cached playlist is its limit's own.
+
+A packaged playlist, which a client may keep for a minute, says `Vary:
+Authorization`: at one address it is kept for one credential.
+
+A rendition is over the limit by the height its quality is named by
+([Quality names](#quality-names)): a 1920×800 film is 1080p, a 3840×1606 one
+2160p. A rendition or a file of no known size is over every limit.
+
+| What | Held to the limit |
+|------|-------------------|
+| packaged master, extras' too | no variant or I-frame playlist of a taller rung; a `q` naming one plays the ladder |
+| `/info`, extras' too | no taller rung in `qualities`; `width`, `height` and `video_codec` of a packaged title are of a rung within it |
+| a package with no rung within it | plays on the fly |
+| `{vN}/playlist.m3u8`, `iframes.m3u8`, `init.mp4`, `seg-{n}.m4s` of a taller rung | 403 |
+| the transcode ladder (`high`, `medium`, `low`) | encodes within it; 403 where the source's size is not known |
+| an original over it | never copied: the master sends to the ladder, `copy/`, `video/` and `audiocopy{n}/` answer 403 |
+
+Audio renditions, subtitles and the seek bar's pictures (320×180) are not
+held. `/info` of a title played on the fly keeps the `width` and `height` of
+the file it is made from.
+
+**Which rolls first.** This service first, then chino-api. A chino-stream
+from before ignores the parameter and the mark, so a newer chino-api in front
+of it limits nothing. A newer chino-stream holds bearers and passes by
+itself, with a chino-api from before as well.
 
 ## Where a title plays from
 
