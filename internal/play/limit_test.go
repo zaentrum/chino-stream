@@ -90,13 +90,23 @@ func TestALimitedMasterHasNoTallerRung(t *testing.T) {
 }
 
 // A packaged playlist a client may keep is kept for its own credential's
-// header: one address, two people, two lists. (highest quality)
+// header: one address, two people, two lists. The 304 that renews it says so
+// too. (highest quality)
 func TestAKeptPlaylistVariesByCredential(t *testing.T) {
 	h := &HLSHandler{Packages: usePackages(t, filepath.Join("testdata", "packages")), CacheDir: t.TempDir()}
+	router := chi.NewRouter()
+	router.Route("/api/play/{itemId}", h.Routes)
 	for _, route := range []string{"master.m3u8?caps=avc", "v1/playlist.m3u8"} {
 		w := get(h, "/api/play/"+pkgUHD+"/"+route)
 		if w.Code != 200 || w.Header().Get("Vary") != "Authorization" || w.Header().Get("Cache-Control") != "private, max-age=60" {
 			t.Errorf("%s: %d, %v", route, w.Code, w.Header())
+		}
+		renew := httptest.NewRequest(http.MethodGet, "/api/play/"+pkgUHD+"/"+route, nil)
+		renew.Header.Set("If-None-Match", w.Header().Get("ETag"))
+		again := httptest.NewRecorder()
+		router.ServeHTTP(again, renew)
+		if again.Code != http.StatusNotModified || again.Header().Get("Vary") != "Authorization" {
+			t.Errorf("%s renewed: %d, %v", route, again.Code, again.Header())
 		}
 	}
 }

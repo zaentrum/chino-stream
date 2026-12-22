@@ -287,6 +287,9 @@ func servePlaylistCachedVariant(w http.ResponseWriter, r *http.Request, path, qu
 // URIs name the same paths.
 func servePlaylistBody(w http.ResponseWriter, r *http.Request, cached []byte, values []string, etag string) []byte {
 	etag = sessionETag(etag, values)
+	// What a person is listed follows their credential: at one address a
+	// cache keeps it for that credential's header alone, renewed as fetched.
+	w.Header().Add("Vary", "Authorization")
 	if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return cached
@@ -294,9 +297,6 @@ func servePlaylistBody(w http.ResponseWriter, r *http.Request, cached []byte, va
 	body := fillQuery(cached, values)
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "private, max-age=60")
-	// What a person is listed follows their credential: at one address a
-	// cache keeps it for that credential's header alone.
-	w.Header().Add("Vary", "Authorization")
 	w.Header().Set("ETag", etag)
 	_, _ = w.Write(body)
 	return body
