@@ -687,6 +687,13 @@ starts on and what it may pick:
   in the client's family is listed. `null` when there are fewer than two to
   pick from — every package before the ladder.
 - `default_quality`: `auto`.
+- `original: true` marks every audio track in the title's original language,
+  the one it was made in, which the catalog keeps (katalog-api's
+  `originalLanguage`; an episode's is its series'). Codes are compared by
+  their language ("de", "deu" and "ger" are one; Mandarin counts as Chinese,
+  Cantonese does not). It is absent on every other track, on all of them when
+  the original language is not known or the title has no dialogue, and on an
+  extra's. In every mode, for packaged and on-the-fly tracks alike.
 - `audio_tracks` lists the stereo tracks; `subtitle_tracks` the sidecars,
   each WebVTT one with its HLS rendition dir (`hls`) when it has one: the
   source's own tracks, then the subtitle files from next to it

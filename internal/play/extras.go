@@ -206,10 +206,10 @@ func (h *HLSHandler) ExtraInfo(w http.ResponseWriter, r *http.Request) {
 	if len(mf.Renditions.Video) > 0 && !packagedPlayableBy(mf, caps) {
 		probe := packageProbe(mf)
 		src := &source{key: sourceKey("extra/"+extraID, p), pkg: p, mf: mf, probe: &probe}
-		h.writePackageSourceInfo(w, r, src, caps, area)
+		h.writePackageSourceInfo(w, r, src, caps, area, "")
 		return
 	}
-	writePackagedInfo(w, p, mf, caps, r.URL.Query().Get("q"), area)
+	writePackagedInfo(w, p, mf, caps, r.URL.Query().Get("q"), area, "")
 }
 
 // ExtraRenditionPlaylist serves the media playlist of an extra's video,

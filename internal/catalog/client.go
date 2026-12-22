@@ -150,6 +150,10 @@ type Playback struct {
 	// package is); nil when katalog-api answers none: unknown, measured of
 	// another file, or the whole frame.
 	PictureArea *PictureArea `json:"pictureArea,omitempty"`
+	// OriginalLanguage is the language the item was made in, an ISO 639-2
+	// code (an episode's is its series'); "" when katalog-api says none, as
+	// one from before the field does.
+	OriginalLanguage string `json:"originalLanguage,omitempty"`
 }
 
 // PictureArea is the rectangle of a title's frame its picture fills where the
