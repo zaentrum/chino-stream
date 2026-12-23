@@ -394,6 +394,14 @@ one encode. Every 10 minutes a sweep deletes what is older than 2 hours; the str
 indexes in `copy-index/` stay until unused for 30 days. The chart gives the cache a 5 GiB
 `emptyDir`, so each replica has its own, and it starts empty after a restart.
 
+When the storage fails a read, ffmpeg and ffprobe can still end with exit code 0 and half an
+output, so their messages are read after a good run too, and nothing cut that way is kept: the
+request is answered 502, as when ffmpeg fails, and the next one makes it anew. A window's
+segment shorter than its 6 s is kept only once its run has ended without such a message. A
+copied segment shorter than its plan's, the last one excepted, is served `no-store` and made
+again for the next request. Where ffprobe's messages do not tell a failed read (a keyframe
+list, an MPEG-TS's duration), chino-stream reads the file itself and takes its own error.
+
 ## Quality names
 
 chino-stream names every quality step by one fixed table of heights, so a
