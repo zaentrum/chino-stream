@@ -1,6 +1,7 @@
 package play
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -8,27 +9,62 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Eyevinn/mp4ff/mp4"
 )
+
+// fmp4Segment is a media segment of the track of init, one sample seconds
+// long whose bytes are tag.
+func fmp4Segment(t *testing.T, init []byte, seconds float64, tag string) []byte {
+	t.Helper()
+	for id, timescale := range parseInitTimescales(init) {
+		frag, err := mp4.CreateFragment(1, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frag.AddFullSample(mp4.FullSample{Data: []byte(tag), Sample: mp4.Sample{Flags: mp4.SyncSampleFlags,
+			Dur: uint32(seconds * float64(timescale)), Size: uint32(len(tag))}})
+		var buf bytes.Buffer
+		seg := mp4.NewMediaSegment()
+		seg.AddFragment(frag)
+		if err := seg.Encode(&buf); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	t.Fatal("the init names no track")
+	return nil
+}
 
 // gatedFFmpeg is a fake ffmpeg for a window: it writes a real init (the
 // media fixture's video init, whose timescale the installer reads) and
-// segment 0, then waits for <state>/go before it writes the other segs
-// segments and exits — or until it is killed, or the test that ran it is
-// gone (a run that timed out would leave it waiting for good). Each run is
-// counted in <state>/runs.
+// segment 0, a whole one (its sample's bytes "seg0"), then waits for
+// <state>/go before it writes the other segs segments and exits — or until
+// it is killed, or the test that ran it is gone (a run that timed out would
+// leave it waiting for good). Each run is counted in <state>/runs.
 func gatedFFmpeg(t *testing.T, state string, segs int) string {
 	t.Helper()
 	initSrc := filepath.Join(mediaDir(t), "hls", "v0", "init.mp4")
+	init, err := os.ReadFile(initSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < segs; i++ {
+		b := fmp4Segment(t, init, segmentSec, "seg"+itoa(i))
+		if err := os.WriteFile(filepath.Join(state, "full"+itoa(i)), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return fakeBin(t, "ffmpeg", `
 state='`+state+`'
 n=$(cat "$state/runs" 2>/dev/null || echo 0); echo $((n+1)) > "$state/runs"
 for last; do :; done
 out=$(dirname "$last")
 cp '`+initSrc+`' "$out/init.mp4"
-printf 'seg0' > "$out/seg_0.m4s"
+cp "$state/full0" "$out/seg_0.m4s"
 while [ ! -e "$state/go" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.01; done
 i=1
-while [ "$i" -lt `+itoa(segs)+` ]; do printf "seg$i" > "$out/seg_$i.m4s"; i=$((i+1)); done
+while [ "$i" -lt `+itoa(segs)+` ]; do cp "$state/full$i" "$out/seg_$i.m4s"; i=$((i+1)); done
 `)
 }
 
@@ -71,7 +107,7 @@ func TestAWindowsSegmentsAreServedAsTheyAreFinished(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(state, "go")); err == nil {
 		t.Fatal("the gate opened early")
 	}
-	if b, _ := os.ReadFile(h.cachePath("i1", "high", "10")); string(b) != "seg0" {
+	if b, _ := os.ReadFile(h.cachePath("i1", "high", "10")); !bytes.HasSuffix(b, []byte("seg0")) {
 		t.Errorf("segment 10: %q", b)
 	}
 	// The next segment waits for ffmpeg to finish it, in the same run.
@@ -93,7 +129,7 @@ func TestAWindowsSegmentsAreServedAsTheyAreFinished(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("segment 13 never came")
 	}
-	if b, _ := os.ReadFile(h.cachePath("i1", "high", "13")); string(b) != "seg3" {
+	if b, _ := os.ReadFile(h.cachePath("i1", "high", "13")); !bytes.HasSuffix(b, []byte("seg3")) {
 		t.Errorf("segment 13: %q", b)
 	}
 	waitProductions(t, h)

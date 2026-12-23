@@ -245,7 +245,11 @@ func (h *HLSHandler) joinWindow(ctx context.Context, id, kind, key string, seg i
 
 // windowInstaller installs the files a window's ffmpeg run writes into its
 // temp folder — its init and its segments, in order — into the cache as
-// they are complete (installWindow).
+// they are complete (installWindow). A segment as long as the grid's is
+// installed while the run goes on; a shorter one may be what a read the
+// storage failed left of it (cutshort.go), and waits for the run to end:
+// installed when it ended well and said nothing of the storage, as the last
+// segment of a source is, or one its sound or picture ends in.
 type windowInstaller struct {
 	h         *HLSHandler
 	tmpDir    string
@@ -259,31 +263,60 @@ type windowInstaller struct {
 
 	next       int // the next segment of the window to install
 	timescales map[uint32]uint32
+	said       *toolMessages // the run's
+	init       []byte        // the run's init, once read
+	held       int           // 1 + the segment found short; 0: none
 	// last is when the run started, then when its last segment was installed:
 	// a segment took from there to its own install.
 	last time.Time
 }
 
-// install installs what the run has finished: the init once the first
-// segment is there (ffmpeg writes it before it renames that segment), then
-// the segments from the next one on while they are there (renamed by ffmpeg
-// when complete). Called with final once ffmpeg has exited cleanly: what is
-// there then is complete — the init too, segments or not — and the window
-// ends at the first segment missing.
+// whole says whether the finished segment at path, the window's next, may be
+// installed while the run goes on: it is as long as the grid's, and the run
+// has said nothing of the storage.
+func (wi *windowInstaller) whole(path string) bool {
+	if wi.held == wi.next+1 {
+		return false
+	}
+	if wi.init == nil {
+		b, err := os.ReadFile(filepath.Join(wi.tmpDir, "init.mp4"))
+		if err != nil || len(parseInitTimescales(b)) == 0 {
+			return false // still being written
+		}
+		wi.init = b
+	}
+	segment, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	if segmentSeconds(wi.init, segment) < segmentSec-lengthTolerance {
+		wi.held = wi.next + 1
+		return false
+	}
+	// Asked last: the message of a cut is written before the segment is.
+	return wi.said.err() == nil
+}
+
+// install installs what the run has finished: the segments from the next one
+// on while they are there (renamed by ffmpeg when complete) and whole, the
+// init before the first of them (ffmpeg writes it before it renames that
+// segment). Called with final once ffmpeg has exited cleanly: what is there
+// then is complete — the init too, segments or not — and the window ends at
+// the first segment missing.
 func (wi *windowInstaller) install(final bool) error {
 	cacheRoot := filepath.Dir(wi.h.cachePath(wi.key, wi.quality, "init"))
-	if wi.timescales == nil {
-		if !final && !statOK(filepath.Join(wi.tmpDir, "seg_0.m4s")) {
-			return nil
-		}
-		if err := wi.installInit(cacheRoot, final); err != nil || wi.timescales == nil {
-			return err
-		}
-	}
 	for wi.next < windowSize {
 		segSrc := filepath.Join(wi.tmpDir, fmt.Sprintf("seg_%d.m4s", wi.next))
 		if !statOK(segSrc) {
-			return nil // not finished yet; or, final, the end of the window
+			break // not finished yet; or, final, the end of the window
+		}
+		if !final && !wi.whole(segSrc) {
+			return nil
+		}
+		if wi.timescales == nil {
+			if err := wi.installInit(cacheRoot, final); err != nil || wi.timescales == nil {
+				return err
+			}
 		}
 		if bias := uint64(wi.windowIdx * windowSize * segmentSec); bias > 0 {
 			if err := addTfdtBiasInPlace(segSrc, bias, wi.timescales); err != nil {
@@ -303,6 +336,9 @@ func (wi *windowInstaller) install(final bool) error {
 		if wi.installed != nil {
 			wi.installed()
 		}
+	}
+	if final && wi.timescales == nil {
+		return wi.installInit(cacheRoot, true)
 	}
 	return nil
 }
@@ -344,7 +380,7 @@ func (wi *windowInstaller) installInit(cacheRoot string, final bool) error {
 // they are finished (wi), then, once it exited cleanly, the rest. It returns
 // the tail of ffmpeg's stderr and the first error.
 func (h *HLSHandler) runInstalling(ctx context.Context, args []string, label string, wi *windowInstaller) (string, error) {
-	wi.last = time.Now()
+	wi.last, wi.said = time.Now(), &toolMessages{}
 	stop, stopped := make(chan struct{}), make(chan error, 1)
 	go func() {
 		t := time.NewTicker(installPoll)
@@ -362,7 +398,7 @@ func (h *HLSHandler) runInstalling(ctx context.Context, args []string, label str
 			}
 		}
 	}()
-	tail, err := h.runFFmpeg(ctx, args, label)
+	tail, err := h.runFFmpegHeard(ctx, args, label, wi.said)
 	close(stop)
 	installErr := <-stopped
 	if err != nil {
