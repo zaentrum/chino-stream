@@ -436,7 +436,7 @@ func (h *HLSHandler) copyFingerprintOf(src *source, ix *streamcopy.Index) string
 func (h *HLSHandler) copyRequest(w http.ResponseWriter, r *http.Request) (*source, *streamcopy.Index, bool) {
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return nil, nil, false
 	}
 	if src.fromPackage() {
@@ -1019,7 +1019,7 @@ func (h *HLSHandler) warmCopySession(src *source, ix *streamcopy.Index, plan onT
 func (h *HLSHandler) SurroundAudioPlaylist(w http.ResponseWriter, r *http.Request) {
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return
 	}
 	if a := trackParam(r, surroundPrefix); a < 0 || src.probe == nil || a >= len(src.probe.AudioTracks) {
@@ -1054,7 +1054,7 @@ func (h *HLSHandler) serveAudioWindow(w http.ResponseWriter, r *http.Request, ch
 	}
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return
 	}
 	if src.probe == nil || audioIdx >= len(src.probe.AudioTracks) {

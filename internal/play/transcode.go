@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
 	"os/exec"
 	"strconv"
 )
@@ -68,35 +67,28 @@ func BuildEmbeddedSubtitleFFmpeg(ctx context.Context, ffmpegBin, path string, su
 
 // PipeFFmpegTo wires the ffmpeg command's stdout into w and forwards
 // stderr to the server log so failures are visible. Returns the wait
-// error (which doubles as the "transcode complete" signal).
+// error (which doubles as the "transcode complete" signal), and
+// errStorageRead for a run that says the storage failed a read, whatever
+// its exit status: what w got of it is then not the whole (cutshort.go).
 func PipeFFmpegTo(cmd *exec.Cmd, w io.Writer, label string) error {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("stdout pipe: %w", err)
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("stderr pipe: %w", err)
-	}
+	// A writer, not StderrPipe: Wait returns only after all of stderr has
+	// been copied, so no message is lost.
+	said := &toolMessages{}
+	cmd.Stderr = io.MultiWriter(said, stderrLog(label))
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("ffmpeg start: %w", err)
 	}
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, err := stderr.Read(buf)
-			if n > 0 {
-				log.Printf("ffmpeg %s: %s", label, string(buf[:n]))
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
 	_, copyErr := io.Copy(w, stdout)
 	waitErr := cmd.Wait()
 	if waitErr != nil {
 		return fmt.Errorf("ffmpeg wait: %w", waitErr)
 	}
-	return copyErr
+	if copyErr != nil {
+		return copyErr
+	}
+	return said.err()
 }

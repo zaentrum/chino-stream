@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -386,10 +387,19 @@ func RunFFprobe(ctx context.Context, ffprobeBin, path string) (Probe, error) {
 		path,
 	)
 	var stderr strings.Builder
-	cmd.Stderr = &stderr
+	said := &toolMessages{}
+	cmd.Stderr = io.MultiWriter(said, &stderr)
 	out, err := cmd.Output()
 	if err != nil {
 		return Probe{}, fmt.Errorf("ffprobe: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	// The duration below sizes playlists and windows: none from a read that
+	// failed (cutshort.go).
+	if err := said.err(); err != nil {
+		return Probe{}, fmt.Errorf("ffprobe: %w", err)
+	}
+	if err := endReadable(path); err != nil {
+		return Probe{}, fmt.Errorf("ffprobe: %w", err)
 	}
 
 	var raw struct {

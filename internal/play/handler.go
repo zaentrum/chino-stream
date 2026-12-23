@@ -596,6 +596,8 @@ func (h *Handler) serveSubtitleExtract(w http.ResponseWriter, r *http.Request, s
 	cachePath := h.subCachePath(key, idx, startSec)
 	if err := h.ensureSubtitleCached(r.Context(), clean, idx, startSec, label, cachePath); err != nil {
 		log.Printf("subtitle extract %s: %v", label, err)
+		// Not for as long as the subtitle itself: the next request may get it.
+		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "subtitle extract failed", http.StatusBadGateway)
 		return
 	}

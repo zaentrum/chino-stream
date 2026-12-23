@@ -592,7 +592,7 @@ func (h *HLSHandler) Master(w http.ResponseWriter, r *http.Request) {
 	}
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return
 	}
 	h.serveOnTheFlyMaster(w, r, src, caps)
@@ -847,7 +847,7 @@ func (h *HLSHandler) Prewarm(w http.ResponseWriter, r *http.Request) {
 	}
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return
 	}
 	qParam := r.URL.Query().Get("q")
@@ -901,7 +901,7 @@ func (h *HLSHandler) Playlist(w http.ResponseWriter, r *http.Request) {
 	}
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return
 	}
 	if !encodesWithin(w, r, src) {
@@ -951,7 +951,7 @@ func (h *HLSHandler) InitSegment(w http.ResponseWriter, r *http.Request) {
 	}
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return
 	}
 	// The HW height cap rides on the same ?caps= the master carried, and the
@@ -993,7 +993,7 @@ func (h *HLSHandler) Segment(w http.ResponseWriter, r *http.Request) {
 	}
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return
 	}
 	if !encodesWithin(w, r, src) {
@@ -1598,8 +1598,15 @@ func acquireFFmpegSlot(ctx context.Context) (release func(), err error) {
 // say why a run failed or came up short — and on a failure an error
 // carrying the same tail, so the line that logs the failed request names
 // the cause ("ffmpeg: exit status 1: Unknown encoder 'libfdk_aac'")
-// instead of a bare exit status.
+// instead of a bare exit status. A run that says the storage failed a read
+// has failed (errStorageRead), whatever its exit status (cutshort.go).
 func (h *HLSHandler) runFFmpeg(ctx context.Context, args []string, label string) (string, error) {
+	return h.runFFmpegHeard(ctx, args, label, &toolMessages{})
+}
+
+// runFFmpegHeard is runFFmpeg with said watching the run's messages, for a
+// caller that asks it while the run goes on.
+func (h *HLSHandler) runFFmpegHeard(ctx context.Context, args []string, label string, said *toolMessages) (string, error) {
 	release, err := acquireFFmpegSlot(ctx)
 	if err != nil {
 		return "", fmt.Errorf("ffmpeg slot wait: %w", err)
@@ -1611,12 +1618,15 @@ func (h *HLSHandler) runFFmpeg(ctx context.Context, args []string, label string)
 	// been copied, so the tail is complete (with a pipe, Wait closes it
 	// while the reader may still be draining — losing the last lines,
 	// which are the ones that matter).
-	cmd.Stderr = io.MultiWriter(stderrLog(label), tail)
+	cmd.Stderr = io.MultiWriter(said, stderrLog(label), tail)
 	if err := cmd.Run(); err != nil {
 		if t := tail.String(); t != "" {
 			return t, fmt.Errorf("ffmpeg: %w: %s", err, t)
 		}
 		return "", fmt.Errorf("ffmpeg: %w", err)
+	}
+	if err := said.err(); err != nil {
+		return tail.String(), fmt.Errorf("ffmpeg exited 0: %w", err)
 	}
 	return tail.String(), nil
 }
@@ -1694,7 +1704,7 @@ func (h *HLSHandler) AudioPlaylist(w http.ResponseWriter, r *http.Request) {
 	}
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return
 	}
 	gridPlaylist(w, r, src)
@@ -1746,7 +1756,7 @@ func (h *HLSHandler) AudioInitSegment(w http.ResponseWriter, r *http.Request) {
 	}
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return
 	}
 	if h.pinned(r) {
@@ -1779,7 +1789,7 @@ func (h *HLSHandler) AudioSegment(w http.ResponseWriter, r *http.Request) {
 	}
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return
 	}
 	if h.pinned(r) {

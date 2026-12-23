@@ -116,6 +116,10 @@ func buildPassPlan(ctx context.Context, ffprobeBin, src string, rate int64) (*pa
 		return nil, fmt.Errorf("probe duration: %w", err)
 	}
 	kf, err := keyframesViaMp4ff(src)
+	if storageError(err) {
+		// ffprobe would read what it can and say nothing.
+		return nil, fmt.Errorf("keyframes: %w", err)
+	}
 	if err != nil {
 		log.Printf("mp4ff keyframes %s: %v — falling back to ffprobe", filepath.Base(src), err)
 		kf, err = probeKeyframes(ctx, ffprobeBin, src, rate)
@@ -162,7 +166,7 @@ func groupKeyframes(kf []float64, durMs int64) (segs []passSegment, starts []int
 // On a 4 GB HEVC remux this runs in ~100 ms vs ~20 s for the ffprobe
 // -show_packets path.
 func keyframesViaMp4ff(src string) ([]float64, error) {
-	f, err := os.Open(src)
+	f, err := openSource(src)
 	if err != nil {
 		return nil, err
 	}
@@ -235,8 +239,16 @@ func probeDurationMs(ctx context.Context, ffprobeBin, src string) (int64, error)
 		"-of", "default=noprint_wrappers=1:nokey=1",
 		src,
 	)
+	said := &toolMessages{}
+	cmd.Stderr = said
 	out, err := cmd.Output()
 	if err != nil {
+		return 0, err
+	}
+	if err := said.err(); err != nil {
+		return 0, err
+	}
+	if err := endReadable(src); err != nil {
 		return 0, err
 	}
 	var secs float64
@@ -256,14 +268,30 @@ func probeDurationMs(ctx context.Context, ffprobeBin, src string) (int64, error)
 // attaches side-data fields, so we split on comma and parse the first
 // token rather than the raw line.
 //
-// With a rate (bytes/s), ffprobe reads the file from its standard input at
-// that rate, at the lowest CPU priority: a background build that leaves the
-// storage and the CPU to playback.
+// ffprobe reads the file from its standard input: of a read the storage fails
+// it lists the keyframes up to there and says nothing that tells it from bad
+// data, so the server reads the file itself and a failed read is its error.
+// An MP4 with its index behind its media lists nothing through a pipe: that
+// one ffprobe reads by its path.
+//
+// With a rate (bytes/s), the file is fed at that rate, ffprobe at the lowest
+// CPU priority: a background build that leaves the storage and the CPU to
+// playback.
 func probeKeyframes(ctx context.Context, ffprobeBin, src string, rate int64) ([]float64, error) {
+	kf, err := runKeyframes(ctx, ffprobeBin, src, rate, true)
+	if rate > 0 || storageError(err) || ctx.Err() != nil || err == nil && len(kf) > 0 {
+		return kf, err
+	}
+	return runKeyframes(ctx, ffprobeBin, src, rate, false)
+}
+
+// runKeyframes is one ffprobe run of probeKeyframes, the file fed to it
+// (piped) or named to it.
+func runKeyframes(ctx context.Context, ffprobeBin, src string, rate int64, piped bool) ([]float64, error) {
 	input := src
 	var stdin io.Reader
-	if rate > 0 {
-		f, err := os.Open(src)
+	if piped {
+		f, err := openSource(src)
 		if err != nil {
 			return nil, err
 		}
@@ -272,7 +300,11 @@ func probeKeyframes(ctx context.Context, ffprobeBin, src string, rate int64) ([]
 		if err != nil {
 			return nil, err
 		}
-		stdin, input = io.NewSectionReader(&rateReader{r: f, rate: rate, start: time.Now()}, 0, st.Size()), "pipe:0"
+		var from io.ReaderAt = f
+		if rate > 0 {
+			from = &rateReader{r: f, rate: rate, start: time.Now()}
+		}
+		stdin, input = io.NewSectionReader(from, 0, st.Size()), "pipe:0"
 	}
 	cmd := exec.CommandContext(ctx, ffprobeBin,
 		"-v", "error",
@@ -284,15 +316,21 @@ func probeKeyframes(ctx context.Context, ffprobeBin, src string, rate int64) ([]
 	)
 	cmd.Stdin = stdin
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	said := &toolMessages{}
+	cmd.Stdout, cmd.Stderr = &stdout, io.MultiWriter(said, &stderr)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
 	if rate > 0 {
 		lowestPriority(cmd.Process.Pid)
 	}
+	// A failed read of the file fed to it is Wait's error when ffprobe
+	// itself ended well.
 	if err := cmd.Wait(); err != nil {
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	if err := said.err(); err != nil {
+		return nil, err
 	}
 	out := stdout.Bytes()
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
@@ -319,7 +357,7 @@ func probeKeyframes(ctx context.Context, ffprobeBin, src string, rate int64) ([]
 func (h *HLSHandler) copySource(w http.ResponseWriter, r *http.Request) *source {
 	src, err := h.requestSource(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		sourceError(w, err)
 		return nil
 	}
 	if src.fromPackage() {
@@ -548,9 +586,18 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	cachePath := h.cachePath(itemID, "copy-"+copyPipelineVersion, strconv.Itoa(seg))
-	if err := h.ensurePassthroughSegment(r.Context(), itemID, src.file, plan, seg, cachePath); err != nil {
+	short, err := h.ensurePassthroughSegment(r.Context(), itemID, src.file, plan, seg, cachePath)
+	if err != nil {
 		log.Printf("passthrough seg %s/%d: %v", itemID, seg, err)
 		http.Error(w, "segment failed", http.StatusBadGateway)
+		return
+	}
+	if short != nil {
+		// Not kept here, nor by the client: the next request makes it anew.
+		w.Header().Set("Content-Type", "video/iso.segment")
+		w.Header().Set("Content-Length", strconv.Itoa(len(short)))
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(short)
 		return
 	}
 	h.serveCached(w, r, cachePath, "video/iso.segment")
@@ -559,22 +606,27 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-func (h *HLSHandler) ensurePassthroughSegment(ctx context.Context, itemID, src string, plan *passPlan, seg int, cachePath string) error {
+// ensurePassthroughSegment makes plan segment seg be at cachePath. One that
+// is not the plan's last and comes out shorter than planned is returned
+// instead, and not kept: it is the source's (bad data, a cut file) or what a
+// failed read left of it that ffmpeg said nothing of.
+func (h *HLSHandler) ensurePassthroughSegment(ctx context.Context, itemID, src string, plan *passPlan, seg int,
+	cachePath string) (short []byte, err error) {
 	if statOK(cachePath) {
-		return nil
+		return nil, nil
 	}
 	mu := h.lockFor(fmt.Sprintf("copyseg/%s/%d", itemID, seg))
 	mu.Lock()
 	defer mu.Unlock()
 	if statOK(cachePath) {
-		return nil
+		return nil, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
-		return err
+		return nil, err
 	}
 	tmpDir, err := os.MkdirTemp(filepath.Dir(cachePath), fmt.Sprintf("passseg%d-", seg))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
 	s := plan.Segments[seg]
@@ -615,12 +667,26 @@ func (h *HLSHandler) ensurePassthroughSegment(ctx context.Context, itemID, src s
 	}
 	t0 := time.Now()
 	if _, err := h.runFFmpeg(ctx, args, fmt.Sprintf("passthrough seg %d %s", seg, filepath.Base(src))); err != nil {
-		return err
+		return nil, err
 	}
 	produced := filepath.Join(tmpDir, "seg_0.m4s")
 	if !statOK(produced) {
-		return fmt.Errorf("ffmpeg produced no segment for seg %d", seg)
+		return nil, fmt.Errorf("ffmpeg produced no segment for seg %d", seg)
 	}
 	metrics.ObserveSegment("copy", time.Since(t0), s.DurSec)
-	return os.Rename(produced, cachePath)
+	if seg < len(plan.Segments)-1 {
+		init, err := os.ReadFile(filepath.Join(tmpDir, "init.mp4"))
+		if err != nil {
+			return nil, err
+		}
+		body, err := os.ReadFile(produced)
+		if err != nil {
+			return nil, err
+		}
+		if got := segmentSeconds(init, body); got < s.DurSec-lengthTolerance {
+			log.Printf("passthrough seg %d %s: %.2f s of %.2f s, served and not kept", seg, filepath.Base(src), got, s.DurSec)
+			return body, nil
+		}
+	}
+	return nil, os.Rename(produced, cachePath)
 }
