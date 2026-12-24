@@ -402,6 +402,18 @@ copied segment shorter than its plan's, the last one excepted, is served `no-sto
 again for the next request. Where ffprobe's messages do not tell a failed read (a keyframe
 list, an MPEG-TS's duration), chino-stream reads the file itself and takes its own error.
 
+A storage that is away is not a title that is gone. A request whose original it cannot be asked
+about, or whose probe it fails, is answered 502 and not 404, unless the title has a package to
+play from instead. A window's run that the storage failed is not one of the two a window gets
+before it is given up for two minutes: however long the outage, the window is made as soon as the storage
+is back, and until then it is run at most once a second.
+
+A bad place in a file that lasts fails every time it is read: a subtitle or a segment whose
+making reads it stays 502. Where a file's duration is taken from its end (an MPEG-TS, and
+any container but Matroska, WebM, MP4, QuickTime and AVI) a bad place near the end does not
+refuse the title: it is probed again for every request and plays as far as that probe says, and
+no stream-copy plan is made of it, so it is encoded.
+
 ## Quality names
 
 chino-stream names every quality step by one fixed table of heights, so a
