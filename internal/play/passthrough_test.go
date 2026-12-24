@@ -8,6 +8,15 @@ import (
 	"testing"
 )
 
+// probeKeyframes are the times of the keyframes listKeyframes lists of src.
+func probeKeyframes(ctx context.Context, ffprobe, src string, rate int64) (at []float64, err error) {
+	listed, err := listKeyframes(ctx, ffprobe, src, rate)
+	for _, k := range listed {
+		at = append(at, k.at)
+	}
+	return at, err
+}
+
 // With the ffmpeg and ffprobe on $PATH (the image's, in a container): the
 // stream-copy plan's ffprobe fallback — what a source mp4ff can't read
 // (MKV, WebM) goes through — finds the keyframes, and the plan groups them

@@ -27,8 +27,9 @@ import (
 // stream copy), cached as the windows were, in folders of its own.
 
 // liveSuffix ends the cache folders of the live pipeline ("high-lw1",
-// "audio-0-lw1", "copy-lw1", "sub-lw1"): a flag change never serves one
-// pipeline's segment under the other's init.
+// "audio-0-lw1", "sub-lw1"): a flag change never serves one pipeline's
+// segment under the other's init. The stream copy has one folder per original
+// for both (copyNamespace).
 const liveSuffix = "-lw1"
 
 // livePinParam is the query parameter that pins a session to the live

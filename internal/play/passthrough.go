@@ -2,6 +2,7 @@ package play
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,19 +55,40 @@ type passPlan struct {
 	Segments   []passSegment `json:"segments"`
 }
 
+// copyStamp names a version of an original: its size and modification time.
+func copyStamp(st os.FileInfo) string {
+	return strconv.FormatInt(st.Size(), 36) + "-" + strconv.FormatInt(st.ModTime().UnixNano(), 36)
+}
+
+// copyNamespace is the cache folder of the stream copy of the original at
+// file, and the stamp in its name: a replaced original is served nothing made
+// of the old one.
+func copyNamespace(file string) (ns, stamp string, err error) {
+	st, err := os.Stat(file)
+	if err != nil {
+		return "", "", err
+	}
+	stamp = copyStamp(st)
+	return "copy-" + copyPipelineVersion + "-" + stamp, stamp, nil
+}
+
 // loadOrBuildPlan returns the cached segment plan of src, building one on a
 // miss. The plan is small (~few KB per movie) so we just JSON-encode it next
 // to the segment cache.
 func (h *HLSHandler) loadOrBuildPlan(ctx context.Context, src *source) (*passPlan, error) {
-	return h.loadOrBuildPlanAt(ctx, src.key, src.file, src.probe.StartTimeNs, 0)
+	return h.loadOrBuildPlanAt(ctx, src, 0)
 }
 
-// loadOrBuildPlanAt is loadOrBuildPlan of the file src of the item itemID,
-// which starts at originNs, reading an original without sample tables through
-// at rate bytes/s for its keyframes, its ffprobe at the lowest CPU priority
-// (0: as fast as it goes).
-func (h *HLSHandler) loadOrBuildPlanAt(ctx context.Context, itemID, src string, originNs, rate int64) (*passPlan, error) {
-	planPath := h.cachePath(itemID, "copy-"+copyPipelineVersion, "plan")
+// loadOrBuildPlanAt is loadOrBuildPlan reading an original without sample
+// tables through at rate bytes/s for its keyframes, its ffprobe at the lowest
+// CPU priority (0: as fast as it goes). A plan is kept only of a copy whose
+// start can be made (tryCopy).
+func (h *HLSHandler) loadOrBuildPlanAt(ctx context.Context, src *source, rate int64) (*passPlan, error) {
+	ns, _, err := copyNamespace(src.file)
+	if err != nil {
+		return nil, err
+	}
+	itemID, planPath := src.key, h.cachePath(src.key, ns, "plan")
 	if b, err := os.ReadFile(planPath); err == nil {
 		var p passPlan
 		if json.Unmarshal(b, &p) == nil && len(p.Segments) > 0 {
@@ -84,8 +107,8 @@ func (h *HLSHandler) loadOrBuildPlanAt(ctx context.Context, itemID, src string, 
 	// A plan kept with the persisted indexes (an MPEG-TS original's, whose
 	// item folder the cache's sweep dropped) is not made again.
 	if dir := h.indexDir(); dir != "" {
-		if st, err := os.Stat(src); err == nil {
-			if p, ok := readPersistedPlan(dir, src, st); ok && p.Failed == "" {
+		if st, err := os.Stat(src.file); err == nil {
+			if p, ok := readPersistedPlan(dir, src.file, st); ok && p.Failed == "" {
 				if b, err := json.MarshalIndent(p.Plan, "", "  "); err == nil {
 					_ = writeFileAtomic(planPath, b)
 				}
@@ -93,8 +116,11 @@ func (h *HLSHandler) loadOrBuildPlanAt(ctx context.Context, itemID, src string, 
 			}
 		}
 	}
-	plan, err := buildPassPlan(ctx, h.FFprobeBin, src, rate, originNs)
+	plan, err := buildPassPlan(ctx, h.FFprobeBin, src.file, rate, src.probe.StartTimeNs)
 	if err != nil {
+		return nil, err
+	}
+	if err := h.tryCopy(ctx, src, plan, ns); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(planPath), 0o755); err != nil {
@@ -124,20 +150,46 @@ func buildPassPlan(ctx context.Context, ffprobeBin, src string, rate, originNs i
 		// ffprobe would read what it can and say nothing.
 		return nil, fmt.Errorf("keyframes: %w", err)
 	}
+	// sizes[i] is the video from keyframe i to the next one, in bytes.
+	var sizes []int64
 	if err != nil {
 		log.Printf("mp4ff keyframes %s: %v — falling back to ffprobe", filepath.Base(src), err)
-		kf, err = probeKeyframes(ctx, ffprobeBin, src, rate)
+		listed, err := listKeyframes(ctx, ffprobeBin, src, rate)
 		if err != nil {
 			return nil, fmt.Errorf("probe keyframes: %w", err)
 		}
-		for i := range kf {
-			kf[i] -= float64(originNs) / 1e9
+		kf = nil
+		for _, k := range listed {
+			kf = append(kf, k.at-float64(originNs)/1e9)
+			sizes = append(sizes, k.bytes)
 		}
 	}
 	if len(kf) == 0 {
 		return nil, fmt.Errorf("source has no detectable keyframes")
 	}
-	segs, _ := groupKeyframes(kf, durMs)
+	segs, starts := groupKeyframes(kf, durMs)
+	for n, s := range segs {
+		if s.DurSec > maxCopySegmentSec {
+			return nil, refuseCopy("segment %d is %.0f s long", n, s.DurSec)
+		}
+		if sizes == nil {
+			continue
+		}
+		from, to := starts[n], len(sizes)
+		if n == 0 {
+			from = 0
+		}
+		if n+1 < len(starts) {
+			to = starts[n+1]
+		}
+		var size int64
+		for _, b := range sizes[from:to] {
+			size += b
+		}
+		if size > maxCopySegmentBytes {
+			return nil, refuseCopy("segment %d is %d MB", n, size>>20)
+		}
+	}
 	return &passPlan{DurationMs: durMs, Segments: segs}, nil
 }
 
@@ -195,7 +247,11 @@ func keyframesViaMp4ff(src string, originNs int64) ([]float64, error) {
 	if vt == nil {
 		return nil, errors.New("no video track")
 	}
-	video, err := copyTrackOf(mf, vt, 1, originNs)
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	video, err := copyTrackOf(mf, vt, 1, originNs, st.Size())
 	if err != nil {
 		return nil, err
 	}
@@ -232,17 +288,18 @@ func probeDurationMs(ctx context.Context, ffprobeBin, src string) (int64, error)
 	return int64(secs * 1000), nil
 }
 
-// probeKeyframes lists the PTS of every keyframe in the primary video
-// stream. `-skip_frame nokey` skips non-keyframe decode entirely so
-// this scales O(keyframes) rather than O(frames) — a 2 h movie with
-// 4 s GOP takes ~1 s on a fast disk.
-//
-// Field name note: ffmpeg ≤ 5.x exposed `pkt_pts_time`; ffmpeg 6.0
-// renamed it to `pts_time` and dropped the alias. The current
-// chino-stream image runs ffmpeg 7, so we use the modern name. CSV
-// output may include a trailing comma on the first row when ffprobe
-// attaches side-data fields, so we split on comma and parse the first
-// token rather than the raw line.
+// listedKeyframe is a keyframe as the packet listing gives it: the time it is
+// presented at, and the bytes of the video from it to the next one.
+type listedKeyframe struct {
+	at    float64
+	bytes int64
+}
+
+// listKeyframes lists every keyframe of the primary video stream, in the
+// order they are presented, from the flags of its packets: IDR pictures and
+// recovery points of H.264, the random access pictures of HEVC. No picture is
+// decoded (a decoder asked for keyframes only gives the IDR pictures of H.264
+// alone, one in dozens of an open-GOP broadcast).
 //
 // ffprobe reads the file from its standard input: of a read the storage fails
 // it lists the keyframes up to there and says nothing that tells it from bad
@@ -253,7 +310,7 @@ func probeDurationMs(ctx context.Context, ffprobeBin, src string) (int64, error)
 // With a rate (bytes/s), the file is fed at that rate, ffprobe at the lowest
 // CPU priority: a background build that leaves the storage and the CPU to
 // playback.
-func probeKeyframes(ctx context.Context, ffprobeBin, src string, rate int64) ([]float64, error) {
+func listKeyframes(ctx context.Context, ffprobeBin, src string, rate int64) ([]listedKeyframe, error) {
 	kf, err := runKeyframes(ctx, ffprobeBin, src, rate, true)
 	if rate > 0 || storageError(err) || err == nil && len(kf) > 0 {
 		return kf, err
@@ -261,9 +318,9 @@ func probeKeyframes(ctx context.Context, ffprobeBin, src string, rate int64) ([]
 	return runKeyframes(ctx, ffprobeBin, src, rate, false)
 }
 
-// runKeyframes is one ffprobe run of probeKeyframes, the file fed to it
+// runKeyframes is one ffprobe run of listKeyframes, the file fed to it
 // (piped) or named to it.
-func runKeyframes(ctx context.Context, ffprobeBin, src string, rate int64, piped bool) ([]float64, error) {
+func runKeyframes(ctx context.Context, ffprobeBin, src string, rate int64, piped bool) ([]listedKeyframe, error) {
 	input := src
 	var stdin io.Reader
 	if piped {
@@ -285,9 +342,8 @@ func runKeyframes(ctx context.Context, ffprobeBin, src string, rate int64, piped
 	cmd := exec.CommandContext(ctx, ffprobeBin,
 		"-v", "error",
 		"-select_streams", "v:0",
-		"-skip_frame", "nokey",
-		"-show_entries", "frame=pts_time",
-		"-of", "csv=p=0",
+		"-show_entries", "packet=pts_time,size,flags",
+		"-of", "compact=p=0",
 		input,
 	)
 	cmd.Stdin = stdin
@@ -310,44 +366,64 @@ func runKeyframes(ctx context.Context, ffprobeBin, src string, rate int64, piped
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	out := stdout.Bytes()
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	kf := make([]float64, 0, len(lines))
-	for _, l := range lines {
-		l = strings.TrimSpace(l)
-		if l == "" || l == "N/A" {
-			continue
+	// A line a packet: pts_time=1.400000|size=4096|flags=K__
+	var kf []listedKeyframe
+	for _, l := range strings.Split(stdout.String(), "\n") {
+		var at, flags string
+		var size int64
+		for _, field := range strings.Split(strings.TrimSpace(l), "|") {
+			switch name, v, _ := strings.Cut(field, "="); name {
+			case "pts_time":
+				at = v
+			case "size":
+				size, _ = strconv.ParseInt(v, 10, 64)
+			case "flags":
+				flags = v
+			}
 		}
-		if i := strings.IndexByte(l, ','); i >= 0 {
-			l = l[:i]
+		if v, err := strconv.ParseFloat(at, 64); err == nil && strings.HasPrefix(flags, "K") {
+			kf = append(kf, listedKeyframe{at: v})
 		}
-		v, err := strconv.ParseFloat(l, 64)
-		if err == nil {
-			kf = append(kf, v)
+		if len(kf) > 0 {
+			kf[len(kf)-1].bytes += size
 		}
 	}
+	slices.SortStableFunc(kf, func(a, b listedKeyframe) int { return cmp.Compare(a.at, b.at) })
 	return kf, nil
 }
 
-// copySource is the original the stream-copy request r reads: /copy/ needs
-// the original's own bytes, so a package is never stream-copied (the master
-// never points a client there for one) and answers 404.
-func (h *HLSHandler) copySource(w http.ResponseWriter, r *http.Request) *source {
+// copySource is the original the stream-copy request r reads, and the cache
+// folder of its copy: /copy/ needs the original's own bytes, so a package is
+// never stream-copied (the master never points a client there for one) and
+// answers 404. A session of an original since replaced (its o= the master's
+// stamp of it) is answered 410: it has the old one's init, and loads the
+// title again.
+func (h *HLSHandler) copySource(w http.ResponseWriter, r *http.Request) (*source, string) {
 	src, err := h.requestSource(r)
 	if err != nil {
 		sourceError(w, err)
-		return nil
+		return nil, ""
 	}
 	if src.fromPackage() {
 		http.Error(w, "stream copy needs the original", http.StatusNotFound)
-		return nil
+		return nil, ""
 	}
 	// The copy is the original's own picture: none over the limit.
 	if !capsOf(r).fits(src.probe.Width, src.probe.Height) {
 		refuseTaller(w)
-		return nil
+		return nil, ""
 	}
-	return src
+	ns, stamp, err := copyNamespace(src.file)
+	if err != nil {
+		log.Printf("stream copy %s: %v", src.key, err)
+		http.Error(w, "source read failed", http.StatusBadGateway)
+		return nil, ""
+	}
+	if of := r.URL.Query().Get("o"); of != "" && of != stamp {
+		http.Error(w, "the original was replaced", http.StatusGone)
+		return nil, ""
+	}
+	return src, ns
 }
 
 // goCopy is the index the Go remux copies the original of src from, nil when
@@ -367,7 +443,8 @@ func (h *HLSHandler) goCopy(src *source, pinned bool) (*copyIndex, error) {
 	case err == nil:
 		err = errors.New("no segment in the plan")
 	}
-	if pinned || transientCopyError(err) {
+	// A refused one is not ffmpeg's either.
+	if pinned || transientCopyError(err) || errors.Is(err, errCopyRefused) {
 		return nil, err
 	}
 	return nil, nil
@@ -386,7 +463,7 @@ func (h *HLSHandler) copyPlan(ctx context.Context, src *source, ix *copyIndex) (
 // stream-copy passthrough. EXTINF durations come from the source's
 // actual keyframe spacing because a copy can't re-time samples.
 func (h *HLSHandler) PassthroughPlaylist(w http.ResponseWriter, r *http.Request) {
-	src := h.copySource(w, r)
+	src, _ := h.copySource(w, r)
 	if src == nil {
 		return
 	}
@@ -431,12 +508,16 @@ func (h *HLSHandler) PassthroughPlaylist(w http.ResponseWriter, r *http.Request)
 // PassthroughInit serves the CMAF init segment for the copy rendition: the
 // sample entries of the source's video and first audio track.
 func (h *HLSHandler) PassthroughInit(w http.ResponseWriter, r *http.Request) {
-	src := h.copySource(w, r)
+	src, ns := h.copySource(w, r)
 	if src == nil {
 		return
 	}
 	itemID := src.key
-	initPath := h.cachePath(itemID, "copy-"+copyPipelineVersion, "init")
+	initPath := h.cachePath(itemID, ns, "init")
+	if statOK(initPath) {
+		h.serveCached(w, r, initPath, "video/mp4")
+		return
+	}
 	ix, err := h.goCopy(src, h.pinned(r))
 	switch {
 	case err != nil:
@@ -466,13 +547,17 @@ func (h *HLSHandler) goCopyInit(ctx context.Context, ix *copyIndex, path string)
 	return err
 }
 
-// madeCopy is a copy segment as it was made: its bytes, the time its last
-// frame ends at, and whether the source gave less than the segment holds (bad
-// data, a cut file).
+// madeCopy is what was written of a copy segment: the time its last frame ends
+// at, whether the source gave less than the segment holds (bad data, a cut
+// file) and whether what it gave has a hole. Of a copy ffmpeg made, predicted
+// is a segment that does not start with a picture coded by itself, silent one
+// without the original's sound.
 type madeCopy struct {
-	body []byte
-	end  float64
-	cut  bool
+	end       float64
+	cut       bool
+	holed     bool
+	predicted bool
+	silent    bool
 }
 
 // PassthroughSegment serves segment N from the plan, made unless it is in the
@@ -483,11 +568,17 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "bad segment", http.StatusBadRequest)
 		return
 	}
-	src := h.copySource(w, r)
+	src, ns := h.copySource(w, r)
 	if src == nil {
 		return
 	}
 	itemID := src.key
+	// A segment made before is served as it is, the original's index not read.
+	cachePath := h.cachePath(itemID, ns, strconv.Itoa(seg))
+	if statOK(cachePath) {
+		h.serveCached(w, r, cachePath, "video/iso.segment")
+		return
+	}
 	var plan *passPlan
 	ix, err := h.goCopy(src, h.pinned(r))
 	if err == nil {
@@ -502,57 +593,91 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "segment past end", http.StatusNotFound)
 		return
 	}
-	cachePath := h.cachePath(itemID, "copy-"+copyPipelineVersion, strconv.Itoa(seg))
-	short, err := h.ensurePassthroughSegment(r.Context(), itemID, plan, seg, cachePath, func(ctx context.Context) (madeCopy, error) {
+	short, err := h.ensurePassthroughSegment(r.Context(), itemID, plan, seg, cachePath, func(ctx context.Context, out io.Writer) (madeCopy, error) {
 		if ix != nil {
-			made, err := ix.made(seg)
+			made, err := ix.made(seg, out)
 			countRemux("copy-segment", err)
 			return made, err
 		}
-		return h.cutSegment(ctx, src, plan, seg)
+		return h.cutSegment(ctx, src, plan, seg, ns, out)
 	})
 	if err != nil {
 		log.Printf("passthrough seg %s/%d: %v", itemID, seg, err)
 		http.Error(w, "segment failed", http.StatusBadGateway)
 		return
 	}
-	if short != nil {
+	if short != "" {
 		// Not kept here, nor by the client: the next request makes it anew.
-		w.Header().Set("Content-Type", "video/iso.segment")
-		w.Header().Set("Content-Length", strconv.Itoa(len(short)))
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(short)
+		defer os.Remove(short)
+		serveUnkept(w, short, "video/iso.segment")
 		return
 	}
 	h.serveCached(w, r, cachePath, "video/iso.segment")
 }
 
-// ensurePassthroughSegment makes plan segment seg, made by build, be at
-// cachePath. One that is not the plan's last, of which the source gave less,
-// and that ends sooner than planned is returned instead, and not kept: it is
-// the source's (bad data, a cut file) or what a failed read left of it that
-// nothing said of.
+// serveUnkept serves the file at path as one no cache keeps.
+func serveUnkept(w http.ResponseWriter, path, ctype string) {
+	f, err := os.Open(path)
+	if err != nil {
+		http.Error(w, "cache read", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.Copy(w, f)
+}
+
+// ensurePassthroughSegment makes plan segment seg, written by build, be at
+// cachePath. One of which the source gave a hole, and one of which it gave
+// less and that ends sooner than planned, is not kept: it is the source's (bad
+// data, a cut file) or what a failed read left of it that nothing said of. Its
+// file is returned, for the caller to serve and remove.
 func (h *HLSHandler) ensurePassthroughSegment(ctx context.Context, itemID string, plan *passPlan, seg int, cachePath string,
-	build func(context.Context) (madeCopy, error)) (short []byte, err error) {
+	build func(context.Context, io.Writer) (madeCopy, error)) (short string, err error) {
 	if statOK(cachePath) {
-		return nil, nil
+		return "", nil
 	}
 	mu := h.lockFor(fmt.Sprintf("copyseg/%s/%d", itemID, seg))
 	mu.Lock()
 	defer mu.Unlock()
 	if statOK(cachePath) {
-		return nil, nil
+		return "", nil
 	}
-	t0 := time.Now()
-	made, err := build(ctx)
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(filepath.Dir(cachePath), filepath.Base(cachePath)+".*.tmp")
 	if err != nil {
-		return nil, err
+		return "", err
+	}
+	defer func() {
+		_ = f.Close()
+		if short == "" {
+			// Kept, it has its own name by now.
+			_ = os.Remove(f.Name())
+		}
+	}()
+	t0 := time.Now()
+	made, err := build(ctx, f)
+	if err != nil {
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
 	}
 	s := plan.Segments[seg]
 	metrics.ObserveSegment("copy", time.Since(t0), s.DurSec)
-	if seg < len(plan.Segments)-1 && made.cut && made.end < s.StartSec+s.DurSec-lengthTolerance {
+	switch {
+	case made.holed:
+		log.Printf("passthrough seg %d %s: the source has a hole in it, served and not kept", seg, itemID)
+		return f.Name(), nil
+	case made.cut && made.end < s.StartSec+s.DurSec-lengthTolerance:
 		log.Printf("passthrough seg %d %s: %.2f s of %.2f s, served and not kept", seg, itemID, made.end-s.StartSec, s.DurSec)
-		return made.body, nil
+		return f.Name(), nil
 	}
-	return nil, writeFileAtomic(cachePath, made.body)
+	return "", os.Rename(f.Name(), cachePath)
 }

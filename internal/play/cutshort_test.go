@@ -266,9 +266,15 @@ func copySetup(t *testing.T) (h *HLSHandler, state string) {
 if [ -e "$state/once" ]; then rm "$state/once"; cp "$state/cut" "$last"
 elif [ -e "$state/short" ] || [ -n "$failing" ]; then cp "$state/cut" "$last"; else cp "$state/full" "$last"; fi`)
 	root, src := mediaFile(t, "film.mp4")
-	h = copyHandler(t, root, src, ffmpeg,
-		probeFFprobe(t, probeJSON("mov,mp4,m4a,3gp,3g2,mj2", "h264", 320, 180, "aac", 2, 800_000)))
-	plan := h.cachePath("i1", "copy-"+copyPipelineVersion, "plan")
+	// Without sound, as the copies are.
+	h = copyHandler(t, root, src, ffmpeg, probeFFprobe(t, `{"streams":[{"codec_type":"video","codec_name":"h264",`+
+		`"width":320,"height":180}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"600.0",`+
+		`"bit_rate":"800000"}}`))
+	ns, _, err := copyNamespace(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := h.cachePath("i1", ns, "plan")
 	if err := os.MkdirAll(filepath.Dir(plan), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +295,7 @@ func TestACopiedSegmentCutByTheStorageIsNotKept(t *testing.T) {
 		if w := get(h, "/api/play/i1/copy/"+seg+".m4s"); w.Code != http.StatusBadGateway {
 			t.Errorf("segment %s cut: %d, want 502", seg, w.Code)
 		}
-		if statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, seg)) {
+		if copyKept(h, seg) {
 			t.Errorf("segment %s cut by the storage is in the cache", seg)
 		}
 		setFailing(t, state, false)
@@ -311,7 +317,7 @@ func TestAShortCopiedSegmentIsServedAndNotKept(t *testing.T) {
 	if w.Code != 200 || !strings.HasSuffix(w.Body.String(), "cut") || w.Header().Get("Cache-Control") != "no-store" {
 		t.Errorf("short segment: %d, Cache-Control %q; want it served, no-store", w.Code, w.Header().Get("Cache-Control"))
 	}
-	if statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, "1")) {
+	if copyKept(h, "1") {
 		t.Error("a short segment is in the cache")
 	}
 	init, err := os.ReadFile(filepath.Join(mediaDir(t), "hls", "v0", "init.mp4"))
@@ -325,7 +331,7 @@ func TestAShortCopiedSegmentIsServedAndNotKept(t *testing.T) {
 		w.Header().Get("Cache-Control") != "public, max-age=3600, immutable" {
 		t.Errorf("the plan's last segment, short: %d, Cache-Control %q", w.Code, w.Header().Get("Cache-Control"))
 	}
-	if !statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, "2")) {
+	if !copyKept(h, "2") {
 		t.Error("the plan's last segment is not in the cache")
 	}
 }
@@ -621,7 +627,7 @@ echo '`+probeJSON("matroska,webm", "mpeg2video", 320, 180, "aac", 2, 800_000)+`'
 func TestFFprobeSayingTheStorageFailed(t *testing.T) {
 	_, src := mediaFile(t, "film.mkv")
 	says := `echo '[matroska,webm @ 0x1] Error reading: Input/output error' >&2`
-	listing := fakeBin(t, "ffprobe", "cat >/dev/null\nprintf '0.0\\n6.0\\n'\n"+says)
+	listing := fakeBin(t, "ffprobe", "cat >/dev/null\nprintf 'pts_time=0.0|size=1|flags=K__\\npts_time=6.0|size=1|flags=K__\\n'\n"+says)
 	if kf, err := probeKeyframes(context.Background(), listing, src, 0); !errors.Is(err, errStorageRead) {
 		t.Errorf("keyframes: %v, %v", kf, err)
 	}
@@ -888,7 +894,7 @@ func TestHowShortACopiedSegmentMayBe(t *testing.T) {
 		if w := get(h, "/api/play/i1/copy/"+seg+".m4s"); w.Code != 200 {
 			t.Fatalf("segment %s: %d", seg, w.Code)
 		}
-		if got := statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, seg)); got != c.kept {
+		if got := copyKept(h, seg); got != c.kept {
 			t.Errorf("%v s of 6: kept %v, want %v", c.secs[len(c.secs)-1], got, c.kept)
 		}
 	}

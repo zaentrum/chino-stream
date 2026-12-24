@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -40,6 +41,26 @@ import (
 // cannot read (MPEG-TS, FLV) is copied by ffmpeg and cut into the plan's
 // segments here (copycut.go); on the live pipeline it takes the transcode
 // ladder (remux), as Matroska always has.
+
+// errCopyRefused is an original whose stream copy would not play right: it is
+// not offered, and the title takes the transcode ladder.
+var errCopyRefused = errors.New("the stream copy would not play")
+
+func refuseCopy(format string, a ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{errCopyRefused}, a...)...)
+}
+
+// The longest and the largest segment a copy is offered with: a player holds
+// whole segments, and a keyframe list that misses keyframes makes one of a
+// film.
+const (
+	maxCopySegmentSec   = 60.0
+	maxCopySegmentBytes = 256 << 20
+)
+
+// maxStartGap is the longest a copy may start after its source does: hls.js
+// jumps a gap at the start of up to this.
+const maxStartGap = 2.0
 
 // isoBMFF says whether ffprobe's format name is an ISO base media file
 // (MP4, MOV, M4V, 3GP): what mp4ff reads.
@@ -208,6 +229,14 @@ func buildCopyIndex(path string, durationMs, originNs int64) (*copyIndex, error)
 	if err != nil {
 		return nil, err
 	}
+	vt, at := copyTraks(moov)
+	if at != nil && ix.audio == nil {
+		return nil, fmt.Errorf("audio: %w", errNoSamples)
+	}
+	if err := playableEntries(vt, at); err != nil {
+		return nil, err
+	}
+	ix.startAtKeyframe()
 	kf, kfIdx := ix.video.keyframes()
 	if len(kf) == 0 {
 		return nil, errors.New("the video track has no sync sample")
@@ -222,12 +251,152 @@ func buildCopyIndex(path string, durationMs, originNs int64) (*copyIndex, error)
 	}
 	// The first segment holds what comes before its keyframe too.
 	ix.segStart[0] = 0
-	vt, at := copyTraks(moov)
+	if err := ix.boundedSegments(); err != nil {
+		return nil, err
+	}
+	if err := ix.startingPictures(vt); err != nil {
+		return nil, err
+	}
+	if err := ix.soundThroughout(); err != nil {
+		return nil, err
+	}
 	if ix.init, err = copyInit(moov, vt, at, ix.video, ix.audio); err != nil {
 		return nil, fmt.Errorf("init: %w", err)
 	}
 	ix.codec = entryCodec(vt)
 	return ix, nil
+}
+
+// playableEntries refuses the sample entries of the video and the audio track
+// (at nil: none) that a browser does not take in an init, and rewrites a
+// QuickTime sound description of MPEG-4 audio as MP4 has it.
+func playableEntries(vt, at *mp4.TrakBox) error {
+	if vt.Mdia.Minf.Stbl.Stsd.Children[0].Type() == "encv" {
+		return refuseCopy("the video is encrypted")
+	}
+	if at == nil {
+		return nil
+	}
+	for _, c := range at.Mdia.Minf.Stbl.Stsd.Children {
+		a, ok := c.(*mp4.AudioSampleEntryBox)
+		if !ok {
+			return refuseCopy("audio of the sample entry %q", c.Type())
+		}
+		switch a.Type() {
+		case "mp4a":
+			a.NormalizeQuickTime()
+		case "ac-3", "ec-3", "Opus", "fLaC":
+		default:
+			return refuseCopy("audio of the sample entry %q", a.Type())
+		}
+		if a.QuickTimeVersion != 0 || a.Wave != nil {
+			return refuseCopy("a QuickTime sound description of %q", a.Type())
+		}
+	}
+	return nil
+}
+
+// startAtKeyframe drops what comes before the first keyframe presented from 0
+// on, of both tracks, where an edit list starts inside a group of pictures
+// and that keyframe is at most maxStartGap in: a browser drops the keyframe
+// before the start, and with it every picture up to the next one, under
+// sound.
+func (ix *copyIndex) startAtKeyframe() {
+	const slack = 0.05 // less than a frame at 24 a second
+	times, samples := ix.video.keyframes()
+	if len(times) == 0 || times[0] >= -slack {
+		return
+	}
+	for i, t := range times {
+		if t < -slack {
+			continue
+		}
+		if t > maxStartGap {
+			return
+		}
+		if a := ix.audio; a != nil {
+			a.samples = a.samples[ix.audioAt(t):]
+		}
+		ix.video.samples = ix.video.samples[samples[i]:]
+		return
+	}
+}
+
+// startingPictures refuses an H.264 video whose first segments after the
+// start do not begin with an I picture: the sync samples of a periodic intra
+// refresh are predicted pictures, and a player starting at one shows garbage.
+func (ix *copyIndex) startingPictures(vt *mp4.TrakBox) error {
+	if e := vt.Mdia.Minf.Stbl.Stsd.Children[0].Type(); e != "avc1" && e != "avc3" {
+		return nil
+	}
+	f, err := openSource(ix.path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for n := 1; n < min(3, len(ix.segStart)); n++ {
+		s := ix.video.samples[ix.segStart[n]]
+		zeroed, err := zeroedSample(f, []copySample{s})
+		intra := false
+		if err == nil && !zeroed {
+			intra, err = startsIntra(f, s)
+		}
+		switch {
+		case storageError(err):
+			return err
+		case err != nil || zeroed:
+			// Past a cut file's end, or in a hole: its segment says so.
+		case !intra:
+			return refuseCopy("segment %d starts with a picture that needs others", n)
+		}
+	}
+	return nil
+}
+
+// soundThroughout refuses a sound that stops before the last segment: until a
+// browser has the end of the title it plays no further than the sound goes,
+// and waits at a segment with none. Segments before the sound begins play.
+func (ix *copyIndex) soundThroughout() error {
+	if ix.audio == nil {
+		return nil
+	}
+	begun := false
+	for n := range len(ix.segStart) - 1 {
+		switch has := ix.audioFrom(n) < ix.audioFrom(n+1); {
+		case has:
+			begun = true
+		case begun:
+			return refuseCopy("segment %d has no sound", n)
+		}
+	}
+	return nil
+}
+
+// boundedSegments refuses a plan with a segment longer than
+// maxCopySegmentSec or of more than maxCopySegmentBytes.
+func (ix *copyIndex) boundedSegments() error {
+	for n, s := range ix.plan.Segments {
+		if s.DurSec > maxCopySegmentSec {
+			return refuseCopy("segment %d is %.0f s long", n, s.DurSec)
+		}
+		v1 := len(ix.video.samples)
+		if n+1 < len(ix.segStart) {
+			v1 = ix.segStart[n+1]
+		}
+		var size int64
+		for _, v := range ix.video.samples[ix.segStart[n]:v1] {
+			size += int64(v.size)
+		}
+		if ix.audio != nil {
+			for _, a := range ix.audio.samples[ix.audioFrom(n):ix.audioFrom(n+1)] {
+				size += int64(a.size)
+			}
+		}
+		if size > maxCopySegmentBytes {
+			return refuseCopy("segment %d is %d MB", n, size>>20)
+		}
+	}
+	return nil
 }
 
 // readCopyTracks reads the samples of the video and the first audio track of
@@ -255,16 +424,21 @@ func readCopyTracks(path string, originNs int64) (*copyIndex, *mp4.MoovBox, erro
 		return nil, nil, errors.New("no video track")
 	}
 	ix := &copyIndex{path: path, mtime: st.ModTime(), size: st.Size()}
-	if ix.video, err = copyTrackOf(mf, vt, 1, originNs); err != nil {
+	if ix.video, err = copyTrackOf(mf, vt, 1, originNs, st.Size()); err != nil {
 		return nil, nil, fmt.Errorf("video: %w", err)
 	}
+	// A copied range can hold no sound: its audio track is nil then.
 	if at != nil {
-		if ix.audio, err = copyTrackOf(mf, at, 2, originNs); err != nil {
+		ix.audio, err = copyTrackOf(mf, at, 2, originNs, st.Size())
+		if err != nil && !errors.Is(err, errNoSamples) {
 			return nil, nil, fmt.Errorf("audio: %w", err)
 		}
 	}
 	return ix, mf.Moov, nil
 }
+
+// errNoSamples is a track without a sample.
+var errNoSamples = errors.New("no samples")
 
 // copyTraks are the first video and the first audio track of moov.
 func copyTraks(moov *mp4.MoovBox) (video, audio *mp4.TrakBox) {
@@ -286,23 +460,48 @@ func copyTraks(moov *mp4.MoovBox) (video, audio *mp4.TrakBox) {
 	return video, audio
 }
 
-// entryCodec is the CODECS entry of the video track's sample entry.
+// entryCodec is the CODECS entry of the video track's sample entry, for the
+// H.264 and HEVC entries players know; "" for any other (dvh1: a player takes
+// the generic HEVC name for it, and no player knows dvh1.1.6).
 func entryCodec(t *mp4.TrakBox) string {
-	stsd := t.Mdia.Minf.Stbl.Stsd
-	if stsd == nil || len(stsd.Children) == 0 {
-		return ""
-	}
-	vse, ok := stsd.Children[0].(*mp4.VisualSampleEntryBox)
+	vse, ok := t.Mdia.Minf.Stbl.Stsd.Children[0].(*mp4.VisualSampleEntryBox)
 	if !ok {
 		return ""
 	}
-	return streamcopy.VideoCodecs(vse)
+	switch vse.Type() {
+	case "avc1", "avc3", "hvc1", "hev1":
+		return streamcopy.VideoCodecs(vse)
+	}
+	return ""
+}
+
+// oneMediaEdit refuses an edit list the init's one edit cannot say: more than
+// one edit of media, an edit at another speed, or one after it.
+func oneMediaEdit(trak *mp4.TrakBox) error {
+	if trak.Edts == nil {
+		return nil
+	}
+	media := false
+	for _, elst := range trak.Edts.Elst {
+		for _, e := range elst.Entries {
+			switch {
+			case media:
+				return refuseCopy("an edit list of more than one edit of media")
+			case e.MediaTime < 0:
+			case e.MediaRateInteger != 1 || e.MediaRateFraction != 0:
+				return refuseCopy("an edit list that changes the speed")
+			default:
+				media = true
+			}
+		}
+	}
+	return nil
 }
 
 // copyTrackOf reads the samples of trak — its sample tables and, in a
 // fragmented original, its fragments — as the remux's track id, on the
-// timeline from the source's start at originNs.
-func copyTrackOf(mf *mp4.File, trak *mp4.TrakBox, id uint32, originNs int64) (*copyTrack, error) {
+// timeline from the source's start at originNs, of a file of size bytes.
+func copyTrackOf(mf *mp4.File, trak *mp4.TrakBox, id uint32, originNs, size int64) (*copyTrack, error) {
 	if err := trak.CheckDataIsSelfContained(); err != nil {
 		return nil, err
 	}
@@ -310,12 +509,18 @@ func copyTrackOf(mf *mp4.File, trak *mp4.TrakBox, id uint32, originNs int64) (*c
 	if t.timescale == 0 {
 		return nil, errors.New("zero timescale")
 	}
+	if stsd := trak.Mdia.Minf.Stbl.Stsd; stsd == nil || len(stsd.Children) == 0 {
+		return nil, refuseCopy("a track without a sample description")
+	}
+	if err := oneMediaEdit(trak); err != nil {
+		return nil, err
+	}
 	empty, media := editOffsets(trak, mf.Moov.Mvhd.Timescale)
 	t.base, t.media = empty-t.ticks(float64(originNs)/1e9), media
 	if t.base < 0 {
 		t.base, t.media = 0, t.media-t.base
 	}
-	samples, err := tableSamples(trak.Mdia.Minf.Stbl)
+	samples, err := tableSamples(trak.Mdia.Minf.Stbl, size)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +535,7 @@ func copyTrackOf(mf *mp4.File, trak *mp4.TrakBox, id uint32, originNs int64) (*c
 		}
 	}
 	if len(samples) == 0 {
-		return nil, errors.New("no samples")
+		return nil, errNoSamples
 	}
 	t.samples = samples
 	return t, nil
@@ -368,14 +573,18 @@ func editOffsets(trak *mp4.TrakBox, movieTimescale uint32) (empty, media int64) 
 }
 
 // tableSamples are the samples of a progressive track's sample tables (none
-// for a fragmented one's empty tables).
-func tableSamples(stbl *mp4.StblBox) ([]copySample, error) {
+// for a fragmented one's empty tables) in a file of size bytes.
+func tableSamples(stbl *mp4.StblBox, size int64) ([]copySample, error) {
 	if stbl.Stsz == nil || stbl.Stts == nil || stbl.Stsc == nil {
 		return nil, nil
 	}
 	n := stbl.Stsz.GetNrSamples()
 	if n == 0 {
 		return nil, nil
+	}
+	// A sample takes a byte at least: a larger count is not the file's.
+	if int64(n) > size {
+		return nil, refuseCopy("%d samples in a file of %d bytes", n, size)
 	}
 	durs, err := stbl.Stts.SampleDurations(n)
 	if err != nil {
@@ -429,6 +638,10 @@ func tableSamples(stbl *mp4.StblBox) ([]copySample, error) {
 			if c == 0 || int(c) > len(chunks) {
 				return nil, fmt.Errorf("stsc names chunk %d of %d", c, len(chunks))
 			}
+			// The init has one sample description for a track's samples.
+			if id := stbl.Stsc.GetSampleDescriptionID(int(c)); id != 1 {
+				return nil, refuseCopy("samples of sample description %d", id)
+			}
 			off := int64(chunks[c-1])
 			for k := uint32(0); k < ent.SamplesPerChunk && i < len(out); k++ {
 				out[i].offset = off
@@ -478,6 +691,16 @@ func fragmentSamples(mf *mp4.File, trackID uint32, trex *mp4.TrexBox, next int64
 					base = traf.Tfhd.BaseDataOffset
 				}
 				pos := int64(base)
+				description := uint32(1)
+				if trex != nil {
+					description = trex.DefaultSampleDescriptionIndex
+				}
+				if traf.Tfhd.HasSampleDescriptionIndex() {
+					description = traf.Tfhd.SampleDescriptionIndex
+				}
+				if description != 1 {
+					return nil, refuseCopy("samples of sample description %d", description)
+				}
 				for _, trun := range traf.Truns {
 					trun.AddSampleDefaultValues(traf.Tfhd, trex)
 					if trun.HasDataOffset() {
@@ -595,12 +818,13 @@ func (ix *copyIndex) audioAt(at float64) int {
 // segment is plan segment n of the remux: one fragment with the video samples
 // of the segment and the audio presented with them.
 func (ix *copyIndex) segment(n int) ([]byte, error) {
-	made, err := ix.made(n)
-	return made.body, err
+	var b bytes.Buffer
+	_, err := ix.made(n, &b)
+	return b.Bytes(), err
 }
 
-// made is segment n, and what the file gave of it.
-func (ix *copyIndex) made(n int) (madeCopy, error) {
+// made writes segment n to w, and says what the file gave of it.
+func (ix *copyIndex) made(n int, w io.Writer) (madeCopy, error) {
 	if n < 0 || n >= len(ix.segStart) {
 		return madeCopy{}, errPastEnd
 	}
@@ -616,13 +840,14 @@ func (ix *copyIndex) made(n int) (madeCopy, error) {
 	if st, err := f.Stat(); err != nil || st.Size() != ix.size || !st.ModTime().Equal(ix.mtime) {
 		return madeCopy{}, errOriginalChanged
 	}
-	return ix.fragment(f, n, v0, v1, ix.audioFrom(n), ix.audioFrom(n+1))
+	return ix.fragment(f, w, n, v0, v1, ix.audioFrom(n), ix.audioFrom(n+1))
 }
 
-// fragment is one fragment, number n+1, of the video samples [v0,v1) and the
-// audio samples [a0,a1) read from f: of a cut file those it holds whole, and
-// says so.
-func (ix *copyIndex) fragment(f io.ReaderAt, n, v0, v1, a0, a1 int) (madeCopy, error) {
+// fragment writes to w one fragment, number n+1, of the video samples [v0,v1)
+// and the audio samples [a0,a1) read from f, holding none of their bytes: of
+// a cut file those it holds whole, and says so, as it says of one with a
+// hole.
+func (ix *copyIndex) fragment(f io.ReaderAt, w io.Writer, n, v0, v1, a0, a1 int) (madeCopy, error) {
 	type part struct {
 		t       *copyTrack
 		samples []copySample
@@ -659,11 +884,7 @@ func (ix *copyIndex) fragment(f io.ReaderAt, n, v0, v1, a0, a1 int) (madeCopy, e
 		return made, err
 	}
 	for _, p := range parts {
-		data, err := readSampleData(f, p.samples)
-		if err != nil {
-			return made, err
-		}
-		for i, s := range p.samples {
+		for _, s := range p.samples {
 			flags := mp4.SyncSampleFlags
 			if !s.sync {
 				flags = mp4.SetNonSyncSampleFlags(0)
@@ -672,47 +893,90 @@ func (ix *copyIndex) fragment(f io.ReaderAt, n, v0, v1, a0, a1 int) (madeCopy, e
 			if decode < 0 {
 				return made, fmt.Errorf("a sample of segment %d decodes before the start", n)
 			}
-			full := mp4.FullSample{Sample: mp4.Sample{Flags: flags, Dur: s.dur, Size: s.size, CompositionTimeOffset: s.cto},
-				DecodeTime: uint64(decode), Data: data[i]}
-			if err := frag.AddFullSampleToTrack(full, p.t.id); err != nil {
+			sample := mp4.Sample{Flags: flags, Dur: s.dur, Size: s.size, CompositionTimeOffset: s.cto}
+			if err := frag.AddSampleToTrack(sample, p.t.id, uint64(decode)); err != nil {
 				return made, err
 			}
 		}
+		made.holed = made.holed || timeGap(p.t.timescale, p.samples)
 	}
-	var buf bytes.Buffer
-	if err := remuxStyp().Encode(&buf); err != nil {
+	if err := remuxStyp().Encode(w); err != nil {
 		return made, err
 	}
-	if err := frag.Encode(&buf); err != nil {
+	// The boxes, then the samples' bytes, in the order the track runs say.
+	if err := frag.Encode(w); err != nil {
 		return made, err
 	}
-	made.body = buf.Bytes()
+	buf := make([]byte, 1<<20)
+	for _, p := range parts {
+		if p.t == ix.video {
+			zeroed, err := zeroedSample(f, p.samples)
+			if err != nil {
+				return made, err
+			}
+			made.holed = made.holed || zeroed
+		}
+		if err := copySampleData(w, f, p.samples, buf); err != nil {
+			return made, err
+		}
+	}
 	return made, nil
+}
+
+// timeGap says whether one of the samples lasts far longer than the others
+// do (over half a second, and four times the middle one): what is left of a
+// hole in a file a demuxer read over.
+func timeGap(timescale uint32, samples []copySample) bool {
+	durs := make([]uint32, len(samples))
+	for i, s := range samples {
+		durs[i] = s.dur
+	}
+	slices.Sort(durs)
+	longest := durs[len(durs)-1]
+	return uint64(longest) > uint64(timescale)/2 && uint64(longest) > 4*uint64(durs[len(durs)/2])
+}
+
+// zeroedSample says whether one of the video samples starts with four zero
+// bytes, which no coded picture does: a hole in the file.
+func zeroedSample(f io.ReaderAt, samples []copySample) (bool, error) {
+	var head [4]byte
+	for _, s := range samples {
+		if s.size < 4 {
+			continue
+		}
+		if _, err := f.ReadAt(head[:], s.offset); err != nil {
+			return false, fmt.Errorf("read at %d: %w", s.offset, err)
+		}
+		if head == [4]byte{} {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // remuxStyp is the styp of a remuxed segment.
 func remuxStyp() *mp4.StypBox { return mp4.NewStyp("msdh", 0, []string{"msdh", "msix"}) }
 
-// readSampleData reads the samples' bytes from f by byte range: one read per
-// run of samples that follow each other in the file (at most 8 MiB).
-func readSampleData(f io.ReaderAt, samples []copySample) ([][]byte, error) {
-	out := make([][]byte, len(samples))
+// copySampleData writes the samples' bytes, read from f by byte range, to w:
+// run by run of samples that follow each other in the file, through buf.
+func copySampleData(w io.Writer, f io.ReaderAt, samples []copySample, buf []byte) error {
 	for i := 0; i < len(samples); {
 		j, end := i+1, samples[i].offset+int64(samples[i].size)
-		for j < len(samples) && samples[j].offset == end && end-samples[i].offset < 8<<20 {
+		for j < len(samples) && samples[j].offset == end {
 			end += int64(samples[j].size)
 			j++
 		}
-		buf := make([]byte, end-samples[i].offset)
-		if _, err := f.ReadAt(buf, samples[i].offset); err != nil {
-			return nil, fmt.Errorf("read %d bytes at %d: %w", len(buf), samples[i].offset, err)
-		}
-		pos := 0
-		for k := i; k < j; k++ {
-			out[k] = buf[pos : pos+int(samples[k].size)]
-			pos += int(samples[k].size)
+		for at := samples[i].offset; at < end; {
+			part := buf[:min(int64(len(buf)), end-at)]
+			if _, err := f.ReadAt(part, at); err != nil {
+				return fmt.Errorf("read %d bytes at %d: %w", len(part), at, err)
+			}
+			if _, err := w.Write(part); err != nil {
+				return err
+			}
+			at += int64(len(part))
 		}
 		i = j
 	}
-	return out, nil
+	return nil
 }

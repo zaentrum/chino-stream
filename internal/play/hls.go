@@ -365,7 +365,12 @@ func (h *HLSHandler) warmCopy(src *source, live bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	ctx = withWarmContext(ctx)
-	initPath := h.cachePath(src.key, "copy-"+copyPipelineVersion, "init")
+	ns, _, err := copyNamespace(src.file)
+	if err != nil {
+		log.Printf("warmCopy %s: %v", src.key, err)
+		return
+	}
+	initPath := h.cachePath(src.key, ns, "init")
 	ix, err := h.goCopy(src, live)
 	switch {
 	case err != nil:
@@ -743,7 +748,16 @@ func (h *HLSHandler) serveOnTheFlyMaster(w http.ResponseWriter, r *http.Request,
 			line = withVideoCodec(line, ix.codec)
 		}
 		sb.WriteString(line + "\n")
-		sb.WriteString(fmt.Sprintf("copy/index.m3u8%s\n", q))
+		// The copy's URIs name the original they are of (copySource).
+		copyQuery := q
+		if _, stamp, err := copyNamespace(src.file); err == nil {
+			if copyQuery == "" {
+				copyQuery = "?o=" + stamp
+			} else {
+				copyQuery += "&o=" + stamp
+			}
+		}
+		sb.WriteString(fmt.Sprintf("copy/index.m3u8%s\n", copyQuery))
 	} else {
 		// Transcode variant — single rung matching ?q=.
 		group := ""

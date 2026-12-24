@@ -252,8 +252,9 @@ func TestAnOriginalOverTheLimitIsNeverCopied(t *testing.T) {
 	inPlaceWarms(t)
 	captureLog(t)
 	probe := liveProbe("mov,mp4,m4a,3gp,3g2,mj2", "h264", 3840, 2160, "aac", "20.021")
-	h, _, _ := liveOriginal(t, probe, nil, LiveWorkerOff)
+	h, _, file := liveOriginal(t, probe, nil, LiveWorkerOff)
 	ph := &Handler{Catalog: h.Catalog, MediaRoot: h.MediaRoot, FFprobeBin: h.FFprobeBin, CacheDir: h.CacheDir, HLS: h}
+	plannedCopy(t, h, file)
 	const caps = "?caps=avc,aac"
 	if body := get(h, "/api/play/i1/master.m3u8"+caps).Body.String(); !strings.Contains(body, "copy/index.m3u8") {
 		t.Fatalf("no limit: %s", body)

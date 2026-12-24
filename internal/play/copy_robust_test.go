@@ -632,7 +632,7 @@ func TestAnMPEGTSPlanOutlivesTheSweep(t *testing.T) {
 	h.copyWork.Wait()
 	waitProductions(t, h)
 	h.sweep(0) // every item's folder, the persisted indexes kept
-	if statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, "plan")) {
+	if copyKept(h, "plan") {
 		t.Fatal("the sweep kept the item's plan")
 	}
 	queued := testutil.ToFloat64(metrics.CopyScanQueue)

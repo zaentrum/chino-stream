@@ -85,7 +85,14 @@ func (h *HLSHandler) planOnTheFly(ctx context.Context, src *source, caps Caps, q
 	}
 	if sp.muxed {
 		if isoBMFF(p.Container) {
-			return onTheFlyPlan{mode: "passthrough", reason: "The video and the audio play as they are in the file."}
+			_, err := loadCopyIndex(src.file, p.DurationMs, p.StartTimeNs)
+			switch {
+			case err == nil:
+				return onTheFlyPlan{mode: "passthrough", reason: "The video and the audio play as they are in the file."}
+			case errors.Is(err, errCopyRefused) || transientCopyError(err):
+				return onTheFlyPlan{mode: "transcode", reason: encodeReason("the file could not be played as it is", audio), fallback: "plan"}
+			}
+			// One mp4ff cannot read is ffmpeg's, as other containers are.
 		}
 		if h.Live.On() {
 			// The live pipeline stream-copies what mp4ff reads only.
@@ -178,15 +185,15 @@ const (
 // cache's sweep leaves alone: put back in the item's cache then), else
 // failed, for a while or until the file changes.
 func (h *HLSHandler) passPlanState(src *source) int {
-	planPath := h.cachePath(src.key, "copy-"+copyPipelineVersion, "plan")
-	if statOK(planPath) {
-		return planReady
-	}
 	st, err := os.Stat(src.file)
 	if err != nil {
 		return planNone
 	}
-	if until, ok := h.passPlanFails.Load(src.file); ok && time.Now().Before(until.(time.Time)) {
+	planPath := h.cachePath(src.key, "copy-"+copyPipelineVersion+"-"+copyStamp(st), "plan")
+	if statOK(planPath) {
+		return planReady
+	}
+	if until, ok := h.passPlanFails.Load(src.file + "|" + copyStamp(st)); ok && time.Now().Before(until.(time.Time)) {
 		return planFailed
 	}
 	dir := h.indexDir()
@@ -217,15 +224,21 @@ func (h *HLSHandler) queuePassPlan(src *source) {
 	if err != nil {
 		return
 	}
-	key, file, origin := src.key, src.file, src.probe.StartTimeNs
+	of, probe := *src, *src.probe
+	of.probe = &probe
+	file := of.file
 	j := copyScanJob{path: file, size: st.Size(), mtime: st.ModTime(), dir: h.indexDir()}
 	j.passPlan = func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		plan, err := h.loadOrBuildPlanAt(ctx, key, file, origin, copyScanRate)
+		plan, err := h.loadOrBuildPlanAt(ctx, &of, copyScanRate)
 		if err != nil {
-			log.Printf("stream copy plan of %s: %v — the encode path for %v", src.label(), err, passPlanRetry)
-			h.passPlanFails.Store(file, time.Now().Add(passPlanRetry))
+			log.Printf("stream copy plan of %s: %v — the encode path for %v", of.label(), err, passPlanRetry)
+			h.passPlanFails.Store(file+"|"+copyStamp(st), time.Now().Add(passPlanRetry))
+			// Refused, it is so until the file changes.
+			if errors.Is(err, errCopyRefused) {
+				writePersistedPlan(j.dir, file, st, nil, err.Error())
+			}
 			return
 		}
 		writePersistedPlan(j.dir, file, st, plan, "")
@@ -236,8 +249,8 @@ func (h *HLSHandler) queuePassPlan(src *source) {
 // passPlanFailed notes that the muxed stream copy's plan of the job's file
 // could not be made (the build panicked): kept until the file changes.
 func (h *HLSHandler) passPlanFailed(j copyScanJob, err error) {
-	h.passPlanFails.Store(j.path, time.Now().Add(passPlanRetry))
 	if st, serr := os.Stat(j.path); serr == nil && st.Size() == j.size && st.ModTime().Equal(j.mtime) {
+		h.passPlanFails.Store(j.path+"|"+copyStamp(st), time.Now().Add(passPlanRetry))
 		writePersistedPlan(j.dir, j.path, st, nil, err.Error())
 	}
 }

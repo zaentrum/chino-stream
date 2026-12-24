@@ -30,6 +30,7 @@ type madeClip struct {
 	audioSeconds  int // 0: seconds
 	movflags      string
 	onlyOpenGOPHs bool
+	leading       bool    // HEVC: 11 pictures lead each keyframe, not 3 at most
 	trim          float64 // cut off its start by stream copy: an edit list
 	clock         int     // the seconds its timestamps start at
 }
@@ -65,8 +66,13 @@ func (c madeClip) make(t *testing.T, ffmpeg string) (root, file string) {
 		if c.onlyOpenGOPHs {
 			open = "1"
 		}
+		bframes := "bframes=3"
+		if c.leading {
+			// 11 B pictures and a P: a keyframe every 48 has 11 before it.
+			bframes = "bframes=11:b-adapt=0:rc-lookahead=20"
+		}
 		args = append(args, "-preset", "ultrafast", "-tag:v", "hvc1", "-x265-params",
-			"scenecut=0:bframes=3:open-gop="+open+":log-level=error")
+			"scenecut=0:"+bframes+":open-gop="+open+":log-level=error")
 	}
 	if c.keyframesAt != "" {
 		args = append(args, "-g", "1000", "-keyint_min", "1000", "-force_key_frames", c.keyframesAt)
@@ -128,6 +134,12 @@ func packetsOf(t *testing.T, ffprobe, file string) map[string][]pkt {
 	return res
 }
 
+// copyKept says whether the cache keeps leaf of a copy of the item i1.
+func copyKept(h *HLSHandler, leaf string) bool {
+	found, _ := filepath.Glob(h.cachePath("i1", "copy-"+copyPipelineVersion+"-*", leaf))
+	return len(found) > 0
+}
+
 // plannedSegment is a segment as a media playlist states it.
 type plannedSegment struct {
 	uri        string
@@ -164,20 +176,24 @@ func checkWholeCopy(t *testing.T, h *HLSHandler, ffmpeg, ffprobe, file string) {
 	}
 	run(t, ffmpeg, append(args, ref)...)
 	want := packetsOf(t, ffprobe, ref)
-	// Of an original whose start an edit list cuts off, what is presented
-	// from 0 on is compared: ffmpeg drops packets before the cut that the copy
-	// keeps for the edit to trim, and moves the picture onto the cut by part of
-	// a frame.
-	shown, near := func(ps []pkt) []pkt { return ps }, 0.002
-	if strings.HasPrefix(filepath.Base(file), "cut-") {
-		shown, near = func(ps []pkt) (out []pkt) {
-			for _, p := range ps {
-				if p.pts >= 0 {
-					out = append(out, p)
-				}
+	// Of an original whose start an edit list cuts off inside a group of
+	// pictures, the copy starts at the first keyframe after the cut, from, both
+	// tracks: what the source presents from there on is compared, its picture
+	// within the part of a frame ffmpeg moves it onto the cut by.
+	cut, from, near := strings.HasPrefix(filepath.Base(file), "cut-"), 0.0, 0.002
+	if cut {
+		near = 0.005
+	}
+	// half is half a frame of the sound: the copy's starts with the frame whose
+	// middle is at from or after it.
+	const half = 0.012
+	shown := func(typ string, ps []pkt) (out []pkt) {
+		for _, p := range ps {
+			if !cut || p.pts >= from-near || typ == "audio" && p.pts >= from-half {
+				out = append(out, p)
 			}
-			return out
-		}, 0.005
+		}
+		return out
 	}
 
 	pl := get(h, "/api/play/i1/copy/index.m3u8")
@@ -200,6 +216,14 @@ func checkWholeCopy(t *testing.T, h *HLSHandler, ffmpeg, ffprobe, file string) {
 		if w := get(h, "/api/play/i1/copy/"+plan[i].uri); w.Code != 200 {
 			t.Fatalf("segment %d asked first: %d %q", i, w.Code, w.Body)
 		}
+	}
+	if cut {
+		w := get(h, "/api/play/i1/copy/"+plan[0].uri)
+		v := packetsOf(t, ffprobe, writeTemp(t, "seg.mp4", append(append([]byte(nil), init.Body.Bytes()...), w.Body.Bytes()...)))["video"]
+		if len(v) == 0 || v[0].pts <= 0 || v[0].pts > maxStartGap {
+			t.Fatalf("the copy of a cut start starts with %+v", v[:min(1, len(v))])
+		}
+		from = v[0].pts
 	}
 	for i, s := range plan {
 		w := get(h, "/api/play/i1/copy/"+s.uri)
@@ -224,7 +248,7 @@ func checkWholeCopy(t *testing.T, h *HLSHandler, ffmpeg, ffprobe, file string) {
 			t.Errorf("segment %d starts at %.3f, the plan says %.3f", i, v[0].pts, s.start)
 		}
 		for typ, ps := range got {
-			total[typ] += len(shown(ps))
+			total[typ] += len(shown(typ, ps))
 			for _, p := range ps {
 				if i > 0 && p.pts < s.start-frame && !(typ == "video" && p.dts >= v[0].dts) ||
 					i < len(plan)-1 && p.pts >= end+frame {
@@ -248,7 +272,7 @@ func checkWholeCopy(t *testing.T, h *HLSHandler, ffmpeg, ffprobe, file string) {
 	file2 := writeTemp(t, "copy.mp4", joined)
 	got := packetsOf(t, ffprobe, file2)
 	for typ, src := range want {
-		src, joined := shown(src), shown(got[typ])
+		src, joined := shown(typ, src), shown(typ, got[typ])
 		if len(joined) != len(src) || total[typ] != len(src) {
 			t.Errorf("%s: %d packets joined, %d over the segments, %d in the source", typ, len(joined), total[typ], len(src))
 		}
@@ -300,8 +324,11 @@ func wholeCopyClips() map[string]madeClip {
 		"mp4, index last, uneven": {name: "b.mp4", video: "libx264", audio: "aac", keyframesAt: uneven, seconds: 24},
 		"mp4, picture late":       {name: "c.mp4", video: "libx264", audio: "aac", late: 1.5, seconds: 20},
 		"mp4, sound longer":       {name: "d.mp4", video: "libx264", audio: "aac", seconds: 18, audioSeconds: 23},
-		"mp4, sound shorter":      {name: "e.mp4", video: "libx264", audio: "aac", seconds: 20, audioSeconds: 9},
+		"mp4, sound shorter":      {name: "e.mp4", video: "libx264", audio: "aac", seconds: 20, audioSeconds: 15},
 		"mp4, HEVC open GOP":      {name: "f.mp4", video: "libx265", audio: "aac", seconds: 20, onlyOpenGOPHs: true},
+		// The pictures that lead the next keyframe are decoded after it, so
+		// each segment ends near half a second short of the plan, whole.
+		"mp4, HEVC, no sound":     {name: "l.mp4", video: "libx265", seconds: 20, onlyOpenGOPHs: true, leading: true},
 		"mp4, AC-3":               {name: "g.mp4", video: "libx264", audio: "ac3", seconds: 20},
 		"mp4, fragmented":         {name: "i.mp4", video: "libx264", audio: "aac", seconds: 20, movflags: "+frag_keyframe+empty_moov"},
 		"mp4, start cut off":      {name: "k.mp4", video: "libx264", audio: "aac", seconds: 23, trim: 3},
@@ -317,7 +344,7 @@ func wholeCopyClips() map[string]madeClip {
 		"ts, picture late":        {name: "c.ts", video: "libx264", audio: "aac", late: 1.5, seconds: 20},
 		"ts, HEVC open GOP":       {name: "d.ts", video: "libx265", audio: "aac", seconds: 20, onlyOpenGOPHs: true},
 		"ts, AC-3, sound longer":  {name: "e.ts", video: "libx264", audio: "ac3", seconds: 18, audioSeconds: 23},
-		"ts, E-AC-3, shorter":     {name: "f.ts", video: "libx264", audio: "eac3", seconds: 20, audioSeconds: 9},
+		"ts, E-AC-3, shorter":     {name: "f.ts", video: "libx264", audio: "eac3", seconds: 20, audioSeconds: 15},
 		"ts, MP3":                 {name: "g.ts", video: "libx264", audio: "libmp3lame", seconds: 20},
 		"ts, MP2":                 {name: "h.ts", video: "libx264", audio: "mp2", seconds: 20},
 	}
@@ -336,7 +363,7 @@ func TestAPlanMadeInTheBackgroundCopiesWhole(t *testing.T) {
 	waitProductions(t, h)
 	h.copyWork.Wait()
 	h.streamIndexes.jobs.Wait()
-	if !statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, "plan")) {
+	if !copyKept(h, "plan") {
 		t.Fatal("the master had no plan made")
 	}
 	checkWholeCopy(t, h, ffmpeg, ffprobe, file)
@@ -370,13 +397,39 @@ func TestEveryCopiedSegmentHoldsWhatThePlanSays(t *testing.T) {
 			}
 			pl := get(h, "/api/play/i1/copy/index.m3u8")
 			for _, s := range plannedSegments(t, pl.Body.String()) {
-				get(h, "/api/play/i1/copy/"+s.uri)
+				if cc := get(h, "/api/play/i1/copy/"+s.uri).Header().Get("Cache-Control"); cc != "public, max-age=3600, immutable" {
+					t.Errorf("%s: Cache-Control %q", s.uri, cc)
+				}
 			}
 			get(h, "/api/play/i1/copy/init.mp4")
 			if again := lines(t, runs); again != first {
 				t.Errorf("asked again, ffmpeg ran %d more times", again-first)
 			}
 		})
+	}
+}
+
+// keepPlanFor makes the plan and the init of the copy of the file as it was
+// (was) those of the file as it is, none of its segments: an original that
+// reads short with no word of it, its size and date the same to the server.
+func keepPlanFor(t *testing.T, h *HLSHandler, was os.FileInfo, file string) {
+	t.Helper()
+	ns, _, err := copyNamespace(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Dir(h.cachePath("i1", "copy-"+copyPipelineVersion+"-"+copyStamp(was), "plan"))
+	segments, err := filepath.Glob(filepath.Join(old, "[0-9]*"))
+	if err != nil || len(segments) == 0 {
+		t.Fatalf("no segment was made with the plan: %v", err)
+	}
+	for _, s := range segments {
+		if err := os.Remove(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(old, filepath.Dir(h.cachePath("i1", ns, "plan"))); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -406,6 +459,11 @@ func TestACopiedSegmentOfACutSourceIsServedAndNotKept(t *testing.T) {
 			if err := os.Truncate(file, st.Size()*3/8); err != nil {
 				t.Fatal(err)
 			}
+			// An MP4's plan is its index, made anew; the other containers'
+			// is kept as for a file that reads short with no word of it.
+			if name != "mp4" {
+				keepPlanFor(t, h, st, file)
+			}
 			for i, want := range []struct {
 				cc   string
 				kept bool
@@ -414,7 +472,7 @@ func TestACopiedSegmentOfACutSourceIsServedAndNotKept(t *testing.T) {
 				if w.Code != 200 || w.Header().Get("Cache-Control") != want.cc {
 					t.Errorf("segment %d: %d, Cache-Control %q; want %q", i, w.Code, w.Header().Get("Cache-Control"), want.cc)
 				}
-				if got := statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, strconv.Itoa(i))); got != want.kept {
+				if got := copyKept(h, strconv.Itoa(i)); got != want.kept {
 					t.Errorf("segment %d kept: %v", i, got)
 				}
 			}
@@ -509,7 +567,7 @@ func TestAnMP4CopyOfAFailingStorage(t *testing.T) {
 			if w := get(h, "/api/play/i1/copy/"+c.seg+".m4s"); w.Code != http.StatusBadGateway {
 				t.Errorf("the storage failing: %d, want 502", w.Code)
 			}
-			if statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, c.seg)) {
+			if copyKept(h, c.seg) {
 				t.Error("a segment of it is in the cache")
 			}
 			heal()
@@ -559,7 +617,11 @@ func TestTheMasterNamesTheCopiedVideoAsItsInitDoes(t *testing.T) {
 			}
 			master := get(h, "/api/play/i1/master.m3u8?caps="+c.caps+",aac")
 			_, variants := copyMaster(master.Body.String())
-			if len(variants) != 1 || variants[0]["uri"] != "copy/index.m3u8?caps="+c.caps+",aac" {
+			_, stamp, err := copyNamespace(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(variants) != 1 || variants[0]["uri"] != "copy/index.m3u8?caps="+c.caps+",aac&o="+stamp {
 				t.Fatalf("master: %d %s", master.Code, master.Body)
 			}
 			video, audio, _ := strings.Cut(variants[0]["CODECS"], ",")

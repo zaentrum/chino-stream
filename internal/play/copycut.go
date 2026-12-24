@@ -2,14 +2,18 @@ package play
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
+	"github.com/Eyevinn/mp4ff/avc"
 	"github.com/Eyevinn/mp4ff/mp4"
 )
 
@@ -149,6 +153,10 @@ func (h *HLSHandler) ensurePassthroughInit(ctx context.Context, src *source, pla
 		a.setMedia(a.headMedia())
 	}
 	vt, at := copyTraks(head.moov)
+	// Of a track with no packet in the range ffmpeg writes no track at all.
+	if len(src.probe.AudioTracks) > 0 && head.ix.audio == nil {
+		return refuseCopy("the sound starts after the first segment")
+	}
 	init, err := copyInit(head.moov, vt, at, head.ix.video, head.ix.audio)
 	if err != nil {
 		return err
@@ -181,9 +189,10 @@ func initMedia(path string) (video, audio int64, err error) {
 	return video, audio, nil
 }
 
-// cutSegment makes plan segment seg of the copy of src with ffmpeg.
-func (h *HLSHandler) cutSegment(ctx context.Context, src *source, plan *passPlan, seg int) (madeCopy, error) {
-	initPath := h.cachePath(src.key, "copy-"+copyPipelineVersion, "init")
+// cutSegment writes to w plan segment seg of the copy of src with ffmpeg, its
+// cache folder ns.
+func (h *HLSHandler) cutSegment(ctx context.Context, src *source, plan *passPlan, seg int, ns string, w io.Writer) (madeCopy, error) {
+	initPath := h.cachePath(src.key, ns, "init")
 	if err := h.ensurePassthroughInit(ctx, src, plan, initPath); err != nil {
 		return madeCopy{}, fmt.Errorf("init: %w", err)
 	}
@@ -233,8 +242,19 @@ func (h *HLSHandler) cutSegment(ctx context.Context, src *source, plan *passPlan
 			if ix.audio != nil {
 				ix.audio.setMedia(audioMedia)
 			}
-			made, err := ix.fragment(r.file, seg, v0, v1, a0, a1)
-			made.cut = made.cut || cut
+			// Of H.264 a segment starts with an I picture: a recovery point of
+			// a periodic intra refresh is none, and shows garbage from there.
+			predicted := false
+			if seg > 0 && videoFamily(src.probe.VideoCodec) == "h264" {
+				intra, err := startsIntra(r.file, ix.video.samples[v0])
+				if err != nil {
+					return madeCopy{}, err
+				}
+				predicted = !intra
+			}
+			made, err := ix.fragment(r.file, w, seg, v0, v1, a0, a1)
+			made.cut, made.predicted = made.cut || cut, predicted
+			made.silent = len(src.probe.AudioTracks) > 0 && (ix.audio == nil || a1 <= a0)
 			return made, err
 		}()
 		if !errors.Is(err, errNoKeyframe) || from == 0 {
@@ -246,3 +266,65 @@ func (h *HLSHandler) cutSegment(ctx context.Context, src *source, plan *passPlan
 
 // errNoKeyframe is a copied range without the keyframe its segment starts at.
 var errNoKeyframe = errors.New("the segment's keyframe is not in the copied range")
+
+// startsIntra says whether the H.264 sample s of f, its NAL units behind their
+// lengths as an MP4 has them, is an IDR or an I picture.
+func startsIntra(f io.ReaderAt, s copySample) (bool, error) {
+	data := make([]byte, min(int64(s.size), 16<<20))
+	if _, err := f.ReadAt(data, s.offset); err != nil {
+		return false, fmt.Errorf("the first picture: %w", err)
+	}
+	for len(data) > 4 {
+		n := min(int(binary.BigEndian.Uint32(data)), len(data)-4)
+		if n < 1 {
+			return false, nil
+		}
+		nalu := data[4 : 4+n]
+		switch avc.GetNaluType(nalu[0]) {
+		case avc.NALU_IDR:
+			return true, nil
+		case avc.NALU_NON_IDR:
+			slice, err := avc.GetSliceTypeFromNALU(nalu)
+			return err == nil && (slice == avc.SLICE_I || slice == avc.SLICE_SI), nil
+		}
+		data = data[4+n:]
+	}
+	return false, nil
+}
+
+// tryCopy makes the init, the first two segments and the one before the last
+// of the copy ffmpeg makes of src by plan, in its cache folder ns: a copy they
+// cannot be made of is not offered, nor one whose sound stops before the last
+// segment (soundThroughout). A segment of a damaged source is made and not
+// kept, as ever.
+func (h *HLSHandler) tryCopy(ctx context.Context, src *source, plan *passPlan, ns string) error {
+	if err := h.ensurePassthroughInit(ctx, src, plan, h.cachePath(src.key, ns, "init")); err != nil {
+		return fmt.Errorf("init: %w", err)
+	}
+	last := len(plan.Segments) - 1
+	tried := []int{0, min(1, last), max(0, last-1)}
+	slices.Sort(tried)
+	for _, seg := range slices.Compact(tried) {
+		short, err := h.ensurePassthroughSegment(ctx, src.key, plan, seg, h.cachePath(src.key, ns, strconv.Itoa(seg)),
+			func(ctx context.Context, w io.Writer) (madeCopy, error) {
+				made, err := h.cutSegment(ctx, src, plan, seg, ns, w)
+				switch {
+				case err != nil:
+				case made.predicted:
+					err = refuseCopy("segment %d starts with a picture that needs others", seg)
+				case made.cut && !made.holed:
+					err = refuseCopy("segment %d is not all in the range copied for it", seg)
+				case made.silent && !made.holed && seg > 0 && seg < last:
+					err = refuseCopy("segment %d has no sound", seg)
+				}
+				return made, err
+			})
+		if err != nil {
+			return fmt.Errorf("segment %d: %w", seg, err)
+		}
+		if short != "" {
+			_ = os.Remove(short)
+		}
+	}
+	return nil
+}

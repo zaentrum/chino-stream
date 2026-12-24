@@ -63,6 +63,7 @@ func TestCopyVariantDeclaresTheRealAudioCodec(t *testing.T) {
 				FFprobeBin: probeFFprobe(t, tc.probe),
 				CacheDir:   cache,
 			}
+			plannedCopy(t, h, src)
 			body := get(h, "/api/play/i1/master.m3u8"+tc.query).Body.String()
 			if !strings.Contains(body, "\ncopy/index.m3u8") || !strings.Contains(body, tc.codecs+",") {
 				t.Errorf("want the copy variant with %s:\n%s", tc.codecs, body)

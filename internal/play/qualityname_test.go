@@ -667,6 +667,9 @@ func TestOnTheFlyInfoAndMasterNameTheRungs(t *testing.T) {
 				file = "film.mp4"
 			}
 			h, ph := onTheFlyHandlers(t, file, tc.probe)
+			if file == "film.mp4" {
+				plannedCopy(t, h, filepath.Join(h.MediaRoot, file))
+			}
 			query := "?caps=" + tc.caps
 			if tc.q != "" {
 				query += "&q=" + tc.q

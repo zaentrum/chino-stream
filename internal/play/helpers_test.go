@@ -130,6 +130,28 @@ func mediaFile(t *testing.T, name string) (root, path string) {
 	return root, path
 }
 
+// plannedCopy keeps a plan of the stream copy of item i1's original at file,
+// as one made before: an original mp4ff cannot read (these empty ones) is
+// offered as a copy only once it has one.
+func plannedCopy(t *testing.T, h *HLSHandler, file string) {
+	t.Helper()
+	ns, _, err := copyNamespace(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(&passPlan{DurationMs: 6000, Segments: []passSegment{{DurSec: 6}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := h.cachePath("i1", ns, "plan")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // get runs one GET against h's routes, mounted as the router mounts them.
 func get(h *HLSHandler, path string) *httptest.ResponseRecorder {
 	r := chi.NewRouter()

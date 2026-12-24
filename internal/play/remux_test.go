@@ -91,7 +91,11 @@ func TestLiveStreamCopyIsRemuxedInGo(t *testing.T) {
 			const q = "?caps=avc,aac&lw=1"
 
 			master := get(h, "/api/play/i1/master.m3u8?caps=avc,aac")
-			if master.Code != 200 || !strings.Contains(master.Body.String(), "\ncopy/index.m3u8"+q+"\n") || strings.Contains(master.Body.String(), "EXT-X-MEDIA") {
+			_, stamp, err := copyNamespace(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if master.Code != 200 || !strings.Contains(master.Body.String(), "\ncopy/index.m3u8"+q+"&o="+stamp+"\n") || strings.Contains(master.Body.String(), "EXT-X-MEDIA") {
 				t.Fatalf("master: %d\n%s", master.Code, master.Body)
 			}
 			pl := get(h, "/api/play/i1/copy/index.m3u8"+q)

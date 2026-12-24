@@ -253,7 +253,7 @@ func TestMasterAdvertisesWhatTheVariantIs(t *testing.T) {
 			[]string{"BANDWIDTH=3048888,RESOLUTION=1280x720,", `,NAME="Medium (720p)"` + "\nhigh/index.m3u8\n"}},
 		{"stream copy at the source's size and bitrate",
 			probeJSON(mp4, "h264", 1280, 720, "aac", 2, 2_500_000), "",
-			[]string{"BANDWIDTH=2500000,RESOLUTION=1280x720,", `,NAME="Original"` + "\ncopy/index.m3u8\n"}},
+			[]string{"BANDWIDTH=2500000,RESOLUTION=1280x720,", `,NAME="Original"` + "\ncopy/index.m3u8?o="}},
 		// At high's frame, at high's rate: 722,222 and the audio, not
 		// medium's own 750,000.
 		{"the medium rung does not upscale a 360p source",
@@ -281,6 +281,7 @@ func TestMasterAdvertisesWhatTheVariantIs(t *testing.T) {
 				FFprobeBin: probeFFprobe(t, tc.probe),
 				CacheDir:   cache,
 			}
+			plannedCopy(t, h, src)
 			w := get(h, "/api/play/i1/master.m3u8"+tc.query)
 			if w.Code != 200 {
 				t.Fatalf("master: %d %q", w.Code, w.Body)
