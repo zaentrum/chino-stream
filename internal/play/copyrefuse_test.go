@@ -76,6 +76,8 @@ func settlePlans(t *testing.T, h *HLSHandler) {
 // between them, and returns the URI of the copy the second offers ("" none).
 func copyOffered(t *testing.T, h *HLSHandler) string {
 	t.Helper()
+	// A warm the master starts must not outlive the test's folders.
+	inPlaceWarms(t)
 	const master = "/api/play/i1/master.m3u8?caps=avc,hvc,aac"
 	get(h, master)
 	settlePlans(t, h)
@@ -507,6 +509,7 @@ func TestAnEntryNoPlayerKnowsIsNotNamed(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := copyHandler(t, root, file, ffmpeg, ffprobe)
+	inPlaceWarms(t)
 	master := get(h, "/api/play/i1/master.m3u8?caps=hvc,aac")
 	_, variants := copyMaster(master.Body.String())
 	if len(variants) != 1 || !strings.HasPrefix(variants[0]["uri"], "copy/") || variants[0]["CODECS"] != "hvc1.1.6.L120.B0,mp4a.40.2" {

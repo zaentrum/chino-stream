@@ -357,6 +357,7 @@ func TestAPlanMadeInTheBackgroundCopiesWhole(t *testing.T) {
 	captureLog(t)
 	root, file := wholeCopyClips()["ts, picture late"].make(t, ffmpeg)
 	h := copyHandler(t, root, file, ffmpeg, ffprobe)
+	inPlaceWarms(t)
 	if w := get(h, "/api/play/i1/master.m3u8?caps=avc,aac"); w.Code != 200 {
 		t.Fatalf("master: %d %q", w.Code, w.Body)
 	}
