@@ -1620,6 +1620,11 @@ func (h *HLSHandler) runFFmpegHeard(ctx context.Context, args []string, label st
 	// which are the ones that matter).
 	cmd.Stderr = io.MultiWriter(said, stderrLog(label), tail)
 	if err := cmd.Run(); err != nil {
+		// A run the storage failed a read of is that failure, however it
+		// ended (cutshort.go).
+		if serr := said.err(); serr != nil {
+			err = fmt.Errorf("%w: %w", serr, err)
+		}
 		if t := tail.String(); t != "" {
 			return t, fmt.Errorf("ffmpeg: %w: %s", err, t)
 		}

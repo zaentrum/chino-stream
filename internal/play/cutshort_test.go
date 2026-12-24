@@ -673,3 +673,71 @@ func TestHowShortACopiedSegmentMayBe(t *testing.T) {
 		}
 	}
 }
+
+// A run the storage failed is not one of the window's: however long the outage,
+// its requests are answered 502, never that the window is given up, and it is
+// made as soon as the storage is back. ffmpeg's exit code does not matter.
+func TestAStorageOutageIsNotCounted(t *testing.T) {
+	for name, exit := range map[string]string{"exit code 0": "", "exit code 1": `
+[ -z "$failing" ] || { echo '` + demuxError + `' >&2; exit 1; }`} {
+		t.Run(name, func(t *testing.T) {
+			captureLog(t)
+			h, src, state := windowSetup(t, exit+`
+echo run >> "$state/runs"
+if [ -n "$failing" ]; then cp "$state/cut" "$out/seg_0.m4s"; else cp "$state/full" "$out/seg_0.m4s"; fi`)
+			now := time.Now()
+			h.windowFails.now = func() time.Time { return now }
+			setFailing(t, state, true)
+			for i := range 2 * maxWindowAttempts {
+				err := h.wantWindow(t, src, 0)
+				w := httptest.NewRecorder()
+				windowError(w, err, "segment")
+				if !errors.Is(err, errStorageRead) || w.Code != http.StatusBadGateway {
+					t.Fatalf("request %d: %d %v, want 502 of the storage", i, w.Code, err)
+				}
+				waitProductions(t, h)
+				now = now.Add(storagePause)
+			}
+			setFailing(t, state, false)
+			if err := h.wantWindow(t, src, 0); err != nil {
+				t.Fatalf("storage back: %v", err)
+			}
+		})
+	}
+}
+
+// The runs of a window the storage fails are storagePause apart, however fast
+// its requests come.
+func TestRunsOfAFailingStorageArePaused(t *testing.T) {
+	captureLog(t)
+	h, src, state := windowSetup(t, `
+echo run >> "$state/runs"
+cp "$state/cut" "$out/seg_0.m4s"`)
+	setFailing(t, state, true)
+	start := time.Now()
+	for range 2 {
+		if err := h.wantWindow(t, src, 0); !errors.Is(err, errStorageRead) {
+			t.Fatalf("%v, want the storage's failure", err)
+		}
+		waitProductions(t, h)
+	}
+	if took := time.Since(start); took < storagePause {
+		t.Errorf("two runs within %s", took)
+	}
+	if n := lines(t, filepath.Join(state, "runs")); n != 2 {
+		t.Errorf("%d runs, want 2", n)
+	}
+	// The record of the pause is dropped once it is over.
+	now := time.Now()
+	h.windowFails.now = func() time.Time { return now }
+	h.windowFails.storageFailed("i1/high/1")
+	h.windowFails.prune()
+	if h.windowFails.pause("i1/high/1") != storagePause {
+		t.Error("a pause under way is forgotten")
+	}
+	now = now.Add(storagePause)
+	h.windowFails.prune()
+	if len(h.windowFails.unread) != 0 {
+		t.Errorf("records of pauses long over: %v", h.windowFails.unread)
+	}
+}

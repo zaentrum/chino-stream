@@ -27,6 +27,13 @@ const maxWindowAttempts = 2
 // one per player retry.
 const windowRetryCooldown = 2 * time.Minute
 
+// storagePause is the least time between a run of a window that the storage
+// failed a read of and the window's next run. Such a run is not one of the
+// window's failures: the storage's outage says nothing about the window, which
+// plays again as soon as the storage is back. The pause keeps a failing
+// storage from being run against as fast as requests come.
+const storagePause = time.Second
+
 // errWindowUnavailable is returned for a window that is given up on.
 var errWindowUnavailable = errors.New("window unavailable")
 
@@ -43,6 +50,8 @@ type windowFailures struct {
 	mu  sync.Mutex
 	m   map[string]windowFailure
 	now func() time.Time // nil: time.Now (tests stub it)
+	// unread is when a window's last run was failed by the storage.
+	unread map[string]time.Time
 }
 
 type windowFailure struct {
@@ -91,6 +100,27 @@ func (f *windowFailures) fail(key, cause string) int {
 	return rec.count
 }
 
+// storageFailed notes a run of key that the storage failed a read of.
+func (f *windowFailures) storageFailed(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.unread == nil {
+		f.unread = map[string]time.Time{}
+	}
+	f.unread[key] = f.clock()
+}
+
+// pause returns how long key's next run waits for (0 = it may run now).
+func (f *windowFailures) pause(key string) time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	at, ok := f.unread[key]
+	if !ok {
+		return 0
+	}
+	return max(0, storagePause-f.clock().Sub(at))
+}
+
 // clear forgets key: its window produced the segment asked for.
 func (f *windowFailures) clear(key string) {
 	f.mu.Lock()
@@ -108,6 +138,11 @@ func (f *windowFailures) prune() {
 			delete(f.m, key)
 		}
 	}
+	for key, at := range f.unread {
+		if now.Sub(at) >= storagePause {
+			delete(f.unread, key)
+		}
+	}
 }
 
 // produceWindow runs transcode (one ffmpeg run of a whole window) until done
@@ -120,6 +155,8 @@ func (f *windowFailures) prune() {
 //     window went away, a warm hit its timeout, the slot wait was abandoned)
 //     is not charged: it says nothing about whether the window can be
 //     produced.
+//   - A run the storage failed a read of (cutshort.go) is not charged either:
+//     it is returned, and the window's next run waits storagePause.
 //   - Any other failed run is charged and returned; the client may retry.
 //   - A run that exits 0 without the segment (the silent truncation) is
 //     charged and retried at once, after invalidate wipes the partial output.
@@ -140,9 +177,21 @@ func (h *HLSHandler) produceWindow(ctx context.Context, kind, key string, seg in
 				return err
 			}
 		}
+		if d := h.windowFails.pause(key); d > 0 {
+			select {
+			case <-time.After(d):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		tail, err := transcode()
 		if err != nil {
 			if ctx.Err() != nil {
+				return err
+			}
+			if storageError(err) {
+				log.Printf("hls %s %s: %v — not counted", kind, key, err)
+				h.windowFails.storageFailed(key)
 				return err
 			}
 			h.windowFails.fail(key, err.Error())
