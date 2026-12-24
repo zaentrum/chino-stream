@@ -3,8 +3,10 @@ package play
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,15 +75,27 @@ func TestStorageMessages(t *testing.T) {
 	}
 }
 
-// failingFile is a source whose reads fail from the byte from on, as a
-// storage that fails.
+// failingFile is a source whose reads of the bytes from from to until fail, as
+// a storage that fails.
 type failingFile struct {
-	f    *os.File
-	from int64
+	f           *os.File
+	from, until int64
 }
 
 func (f failingFile) eio() error {
 	return &fs.PathError{Op: "read", Path: f.f.Name(), Err: syscall.EIO}
+}
+
+// readable is how much of p a read at the byte at may fill: none within the
+// failing bytes, up to them before.
+func (f failingFile) readable(p []byte, at int64) []byte {
+	switch {
+	case at >= f.until:
+		return p
+	case at >= f.from:
+		return nil
+	}
+	return p[:min(int64(len(p)), f.from-at)]
 }
 
 func (f failingFile) Read(p []byte) (int, error) {
@@ -89,17 +103,19 @@ func (f failingFile) Read(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if at >= f.from {
+	q := f.readable(p, at)
+	if q == nil {
 		return 0, f.eio()
 	}
-	return f.f.Read(p[:min(int64(len(p)), f.from-at)])
+	return f.f.Read(q)
 }
 
 func (f failingFile) ReadAt(p []byte, off int64) (int, error) {
-	if off >= f.from {
+	q := f.readable(p, off)
+	if q == nil {
 		return 0, f.eio()
 	}
-	n, err := f.f.ReadAt(p[:min(int64(len(p)), f.from-off)], off)
+	n, err := f.f.ReadAt(q, off)
 	if err == nil && n < len(p) {
 		err = f.eio()
 	}
@@ -118,6 +134,12 @@ func failStorage(t *testing.T, src string, at float64) (heal func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return failBytes(t, src, int64(at*float64(st.Size())), math.MaxInt64)
+}
+
+// failBytes fails them from the byte from to until.
+func failBytes(t *testing.T, src string, from, until int64) (heal func()) {
+	t.Helper()
 	was := openSource
 	heal = func() { openSource = was }
 	t.Cleanup(heal)
@@ -126,7 +148,7 @@ func failStorage(t *testing.T, src string, at float64) (heal func()) {
 		if err != nil || path != src {
 			return f, err
 		}
-		return failingFile{f, int64(at * float64(st.Size()))}, nil
+		return failingFile{f, from, until}, nil
 	}
 	return heal
 }
@@ -468,24 +490,25 @@ func TestKeyframesOfAnMP4WithItsIndexLast(t *testing.T) {
 
 // ffprobe says nothing of a failed read at the end of a file, where it takes
 // an MPEG-TS's duration from, and reports a shorter one: the server's own
-// read there fails the probe.
+// read there finds it. The probe is then one not to keep, and the duration
+// of a plan, which is kept, is refused.
 func TestADurationOfAFailingStorage(t *testing.T) {
-	root, src := mediaFile(t, "film.ts")
-	_ = root
+	captureLog(t)
+	_, src := mediaFile(t, "film.ts")
 	if err := os.WriteFile(src, make([]byte, 1<<20), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	short := probeFFprobe(t, probeJSON("mpegts", "h264", 320, 180, "aac", 2, 800_000))
 	plain := fakeBin(t, "ffprobe", `echo 6.061333`)
-	if _, err := RunFFprobe(context.Background(), short, src); err != nil {
-		t.Fatalf("healthy probe: %v", err)
+	if p, err := RunFFprobe(context.Background(), short, src); err != nil || p.unkept {
+		t.Fatalf("healthy probe: %v, unkept %v", err, p.unkept)
 	}
 	if ms, err := probeDurationMs(context.Background(), plain, src); err != nil || ms != 6061 {
 		t.Fatalf("healthy duration: %d, %v", ms, err)
 	}
 	failStorage(t, src, 0.9)
-	if _, err := RunFFprobe(context.Background(), short, src); !storageError(err) {
-		t.Errorf("probe: %v, want the storage's failure", err)
+	if p, err := RunFFprobe(context.Background(), short, src); err != nil || !p.unkept {
+		t.Errorf("probe: %v, unkept %v; want a probe that is not kept", err, p.unkept)
 	}
 	if ms, err := probeDurationMs(context.Background(), plain, src); !storageError(err) {
 		t.Errorf("duration: %d, %v; want the storage's failure", ms, err)
@@ -509,23 +532,28 @@ func TestAnUnreadableEndOfAContainerWithItsDuration(t *testing.T) {
 }
 
 // A source the storage fails as it is probed is answered 502, as a failed run,
-// which a player asks for again; and it is not remembered.
+// which a player asks for again; and it is not remembered. ffprobe ends with
+// exit code 1 of a storage that is away from the start.
 func TestASourceTheStorageFailsIsAnswered502(t *testing.T) {
 	captureLog(t)
-	root, src := mediaFile(t, "film.ts")
-	if err := os.WriteFile(src, make([]byte, 1<<20), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, CacheDir: t.TempDir(),
-		FFprobeBin: probeFFprobe(t, probeJSON("mpegts", "h264", 320, 180, "aac", 2, 800_000))}
-	heal := failStorage(t, src, 0.9)
-	for _, route := range []string{"master.m3u8", "copy/index.m3u8"} {
-		w := get(h, "/api/play/i1/"+route)
-		if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), src) {
-			t.Errorf("%s: %d %q, want 502 without the file's path", route, w.Code, w.Body)
+	root, src := mediaFile(t, "film.mkv")
+	state := t.TempDir()
+	setFailing(t, state, true)
+	ffprobe := fakeBin(t, "ffprobe", `
+[ ! -e '`+state+`/failing' ] || { echo '`+src+`: Input/output error' >&2; exit 1; }
+echo '`+probeJSON("matroska,webm", "mpeg2video", 320, 180, "aac", 2, 800_000)+`'`)
+	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, CacheDir: t.TempDir(), FFprobeBin: ffprobe}
+	ph := &Handler{Catalog: h.Catalog, MediaRoot: root, CacheDir: h.CacheDir, FFprobeBin: ffprobe}
+	for route, w := range map[string]*httptest.ResponseRecorder{
+		"master.m3u8":     get(h, "/api/play/i1/master.m3u8"),
+		"copy/index.m3u8": get(h, "/api/play/i1/copy/index.m3u8"),
+		"info":            getPlay(ph, "/api/play/i1/info"),
+	} {
+		if w.Code != http.StatusBadGateway || w.Body.String() != "source read failed\n" {
+			t.Errorf("%s: %d %q, want 502 source read failed", route, w.Code, w.Body)
 		}
 	}
-	heal()
+	setFailing(t, state, false)
 	if w := get(h, "/api/play/i1/master.m3u8"); w.Code != 200 {
 		t.Errorf("storage back: %d %q", w.Code, w.Body)
 	}
@@ -546,6 +574,61 @@ func TestFFprobeSayingTheStorageFailed(t *testing.T) {
 	probing := fakeBin(t, "ffprobe", `echo '{"streams":[],"format":{}}'`+"\n"+says)
 	if _, err := RunFFprobe(context.Background(), probing, src); !errors.Is(err, errStorageRead) {
 		t.Errorf("probe: %v", err)
+	}
+}
+
+// A run of ffprobe that fails of a storage that fails says so as much as one
+// that ends well: its failure is the storage's, and the keyframes are not
+// listed again by the file's path.
+func TestAFailedFFprobeSayingTheStorageFailed(t *testing.T) {
+	_, src := mediaFile(t, "film.mkv")
+	runs := filepath.Join(t.TempDir(), "runs")
+	fails := func(words string) string {
+		return fakeBin(t, "ffprobe", "cat >/dev/null\necho run >> '"+runs+"'\necho 'film.mkv: "+words+"' >&2\nexit 1")
+	}
+	for words, storage := range map[string]bool{"Input/output error": true, "Invalid data found when processing input": false} {
+		bin := fails(words)
+		if _, err := RunFFprobe(context.Background(), bin, src); err == nil || errors.Is(err, errStorageRead) != storage {
+			t.Errorf("%s: probe: %v", words, err)
+		}
+		if _, err := probeDurationMs(context.Background(), bin, src); err == nil || errors.Is(err, errStorageRead) != storage {
+			t.Errorf("%s: duration: %v", words, err)
+		}
+		if err := os.Remove(runs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := probeKeyframes(context.Background(), bin, src, 0); err == nil || errors.Is(err, errStorageRead) != storage {
+			t.Errorf("%s: keyframes: %v", words, err)
+		}
+		if want, got := map[bool]int{true: 1, false: 2}[storage], lines(t, runs); got != want {
+			t.Errorf("%s: the keyframes were listed %d times, want %d", words, got, want)
+		}
+	}
+}
+
+// Of an MP4 whose index, at its end, the storage does not give, ffprobe says
+// only that there is none: the server's own read of the end tells a storage
+// that fails from a file that is damaged.
+func TestAProbeThatFailsWithoutSayingWhy(t *testing.T) {
+	_, src := mediaFile(t, "film.mp4")
+	if err := os.WriteFile(src, make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	says := "echo '[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] moov atom not found' >&2\nexit 1"
+	bin := fakeBin(t, "ffprobe", says)
+	if _, err := RunFFprobe(context.Background(), bin, src); err == nil || errors.Is(err, errStorageRead) {
+		t.Errorf("a damaged file: %v", err)
+	}
+	failStorage(t, src, 0.5)
+	if _, err := RunFFprobe(context.Background(), bin, src); !errors.Is(err, errStorageRead) {
+		t.Errorf("the end unreadable: %v, want the storage's failure", err)
+	}
+	// A run that hung until it was killed is followed by no read of the
+	// server's, which could hang as well.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := RunFFprobe(ctx, fakeBin(t, "ffprobe", "exec sleep 5"), src); err == nil || errors.Is(err, errStorageRead) {
+		t.Errorf("a killed run: %v", err)
 	}
 }
 
@@ -572,6 +655,57 @@ func TestStorageErrnos(t *testing.T) {
 	for _, errno := range []syscall.Errno{syscall.ENOENT, syscall.EACCES, syscall.EPERM, syscall.EISDIR} {
 		if storageError(&fs.PathError{Op: "open", Path: "f", Err: errno}) {
 			t.Errorf("%v is taken for a storage failure", errno)
+		}
+	}
+}
+
+// The end of a file is read where its duration comes from it, and there only:
+// the last 256 KiB of it, and a file that cannot be opened for it counts.
+func TestWhereTheEndIsRead(t *testing.T) {
+	sized := func(name string) string {
+		_, src := mediaFile(t, name)
+		if err := os.WriteFile(src, make([]byte, 1<<20), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return src
+	}
+	for name, read := range map[string]bool{"a.mkv": false, "a.webm": false, "a.mp4": false, "a.m4v": false,
+		"a.mov": false, "a.avi": false, "a.MKV": false, "a.ts": true, "a.m2ts": true, "a.mpg": true} {
+		src := sized(name)
+		failStorage(t, src, 0.5)
+		if err := endReadable(src); storageError(err) != read || !read && err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// Bad 200 KiB before the end, readable again after: the duration's
+	// packets may lie that far in.
+	src := sized("b.ts")
+	failBytes(t, src, 1<<20-200<<10, 1<<20-100<<10)
+	if err := endReadable(src); !errors.Is(err, errStorageRead) {
+		t.Errorf("unreadable 200 KiB before the end: %v", err)
+	}
+	was := openSource
+	t.Cleanup(func() { openSource = was })
+	openSource = func(path string) (sourceFile, error) {
+		return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.EIO}
+	}
+	if err := endReadable(src); !errors.Is(err, errStorageRead) {
+		t.Errorf("a file that cannot be opened: %v", err)
+	}
+}
+
+// The background build of a plan reads the file at its rate, through the pipe,
+// only: a listing of nothing is not tried again by the file's path.
+func TestABackgroundListingIsNotTriedByPath(t *testing.T) {
+	_, src := mediaFile(t, "film.mp4")
+	for rate, want := range map[int64]int{64 << 20: 1, 0: 2} {
+		runs := filepath.Join(t.TempDir(), "runs")
+		listing := fakeBin(t, "ffprobe", "cat >/dev/null\necho run >> '"+runs+"'")
+		if kf, err := probeKeyframes(context.Background(), listing, src, rate); err != nil || len(kf) != 0 {
+			t.Fatalf("rate %d: %v, %v", rate, kf, err)
+		}
+		if got := lines(t, runs); got != want {
+			t.Errorf("rate %d: %d runs, want %d", rate, got, want)
 		}
 	}
 }
@@ -767,5 +901,143 @@ cp "$state/cut" "$out/seg_0.m4s"`)
 	h.windowFails.prune()
 	if len(h.windowFails.unread) != 0 {
 		t.Errorf("records of pauses long over: %v", h.windowFails.unread)
+	}
+}
+
+// failStat fails the stat of the original src, as a storage that is away.
+func failStat(t *testing.T, src string) {
+	t.Helper()
+	was := statSource
+	t.Cleanup(func() { statSource = was })
+	statSource = func(path string) (os.FileInfo, error) {
+		if path == src {
+			return nil, &fs.PathError{Op: "stat", Path: path, Err: syscall.EIO}
+		}
+		return was(path)
+	}
+}
+
+// An original the storage cannot be asked about is not a missing one: with no
+// package to play the answer is 502, which a player asks for again, and not
+// the 404 that says the title was removed - one outside the media root the
+// same, and one whose package cannot be read either.
+func TestAnOriginalTheStorageCannotStatIsAnswered502(t *testing.T) {
+	captureLog(t)
+	root, src := mediaFile(t, "film.mkv")
+	for _, file := range []string{src, "/elsewhere/film.mkv"} {
+		failStat(t, file)
+		h := &HLSHandler{Catalog: fakeKatalog(t, file), MediaRoot: root, CacheDir: t.TempDir()}
+		if w := get(h, "/api/play/i1/master.m3u8"); w.Code != http.StatusBadGateway || w.Body.String() != "source read failed\n" {
+			t.Errorf("%s: master: %d %q", file, w.Code, w.Body)
+		}
+	}
+	ph := &Handler{Catalog: fakeKatalog(t, src), MediaRoot: root, CacheDir: t.TempDir()}
+	for _, route := range []string{"info", "subtitles/0.vtt"} {
+		if w := getPlay(ph, "/api/play/i1/"+route); w.Code != http.StatusBadGateway || w.Body.String() != "source read failed\n" {
+			t.Errorf("%s: %d %q", route, w.Code, w.Body)
+		}
+	}
+
+	// With a package that can be read the title plays from it, as with no
+	// original; with one that cannot, 502 still.
+	l := stageLibrary(t)
+	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, Packages: l.packages, CacheDir: t.TempDir()}
+	ph.Packages, ph.HLS = l.packages, h
+	if w := get(h, "/api/play/"+libItem+"/master.m3u8?caps=avc,aac"); w.Code != 200 {
+		t.Errorf("master from the package: %d %q", w.Code, w.Body)
+	}
+	if w := getPlay(ph, "/api/play/"+libItem+"/info?caps=avc,aac"); w.Code != 200 {
+		t.Errorf("info from the package: %d %q", w.Code, w.Body)
+	}
+	gone := stageLibrary(t)
+	for _, v := range []string{libNew, libOld} {
+		if err := os.Remove(filepath.Join(gone.version(v), ".complete")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.Packages, ph.Packages = gone.packages, gone.packages
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"master": get(h, "/api/play/"+libItem+"/master.m3u8?caps=avc,aac"),
+		"info":   getPlay(ph, "/api/play/"+libItem+"/info?caps=avc,aac"),
+	} {
+		if w.Code != http.StatusBadGateway || w.Body.String() != "source read failed\n" {
+			t.Errorf("%s, no package to read: %d %q", name, w.Code, w.Body)
+		}
+	}
+}
+
+// A probe the storage failed a read of the file's end under answers its
+// request, the title playing as far as it was read, and is not kept.
+func TestAProbeWithAnUnreadableEndIsNotKept(t *testing.T) {
+	captureLog(t)
+	root, src := mediaFile(t, "film.ts")
+	if err := os.WriteFile(src, make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runs := filepath.Join(t.TempDir(), "runs")
+	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, CacheDir: t.TempDir(),
+		FFprobeBin: fakeBin(t, "ffprobe", "echo run >> '"+runs+"'\necho '"+
+			probeJSON("mpegts", "mpeg2video", 320, 180, "aac", 2, 800_000)+"'")}
+	heal := failStorage(t, src, 0.9)
+	ask := func(want int) {
+		t.Helper()
+		if w := get(h, "/api/play/i1/master.m3u8"); w.Code != 200 {
+			t.Fatalf("%d %q", w.Code, w.Body)
+		}
+		if got := lines(t, runs); got != want {
+			t.Errorf("%d probes, want %d", got, want)
+		}
+	}
+	ask(1)
+	ask(2)
+	heal()
+	ask(3)
+	ask(3)
+}
+
+// No answer names a file: the reason goes to the log.
+func TestNoAnswerNamesAFile(t *testing.T) {
+	captureLog(t)
+	const file = "/srv/media/A Film/film.mkv"
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{errNotPlayable, errNotPlayable.Error()},
+		{errExtraNotFound, "extra not found"},
+		{fmt.Errorf("asset path %q is %w %q", file, errOutsideRoots, "/srv/other"), outsideRootsAnswer},
+		{&fs.PathError{Op: "stat", Path: file, Err: syscall.ENOENT}, "source unavailable"},
+	} {
+		w := httptest.NewRecorder()
+		sourceError(w, c.err)
+		if w.Code != http.StatusNotFound || w.Body.String() != c.want+"\n" {
+			t.Errorf("%v: %d %q, want 404 %q", c.err, w.Code, w.Body, c.want)
+		}
+	}
+
+	root, src := mediaFile(t, "film.mkv")
+	bad := fakeBin(t, "ffprobe", "echo '"+src+": Invalid data found when processing input' >&2\nexit 1")
+	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, CacheDir: t.TempDir(), FFprobeBin: bad}
+	if w := get(h, "/api/play/i1/master.m3u8"); w.Code != http.StatusNotFound || w.Body.String() != "source unavailable\n" {
+		t.Errorf("master of a damaged file: %d %q", w.Code, w.Body)
+	}
+	ph := &Handler{Catalog: h.Catalog, MediaRoot: root, CacheDir: h.CacheDir, FFprobeBin: bad}
+	if w := getPlay(ph, "/api/play/i1/info"); w.Code != http.StatusBadGateway || w.Body.String() != "probe failed\n" {
+		t.Errorf("info of a damaged file: %d %q", w.Code, w.Body)
+	}
+
+	// A packaged file that cannot be read: a folder stands for one.
+	dir := t.TempDir()
+	for name, serve := range map[string]func(http.ResponseWriter, *http.Request){
+		"a segment": func(w http.ResponseWriter, r *http.Request) {
+			servePackagedStaticTimed(w, r, dir, nil, "video/iso.segment", "segment not found")
+		},
+		"an init asked by version": func(w http.ResponseWriter, r *http.Request) { serveInitSegment(w, r, dir, nil) },
+	} {
+		w := httptest.NewRecorder()
+		serve(w, httptest.NewRequest(http.MethodGet, "/x?init=1", nil))
+		if w.Code != http.StatusInternalServerError || w.Body.String() != "read failed\n" {
+			t.Errorf("%s: %d %q", name, w.Code, w.Body)
+		}
 	}
 }

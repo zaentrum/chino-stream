@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -268,6 +270,10 @@ type Probe struct {
 	// Indexed inside their kind (audio[N] is `0:a:N` in ffmpeg).
 	AudioTracks    []TrackInfo
 	SubtitleTracks []TrackInfo
+
+	// unkept is a probe the storage failed a read of the file's end under
+	// (cutshort.go): it answers the request at hand and is not kept.
+	unkept bool
 }
 
 // IsHDR reports whether the source carries an HDR transfer function
@@ -391,15 +397,34 @@ func RunFFprobe(ctx context.Context, ffprobeBin, path string) (Probe, error) {
 	cmd.Stderr = io.MultiWriter(said, &stderr)
 	out, err := cmd.Output()
 	if err != nil {
+		// A storage that failed the read is a passing failure, whatever
+		// else ffprobe made of it (cutshort.go).
+		serr := said.err()
+		if serr == nil && ctx.Err() == nil {
+			// ffprobe does not always say so: of an MP4 whose index, at
+			// its end, it cannot read it says "moov atom not found". The
+			// server's own read of that end tells. Not after a run that
+			// hung until it was killed: the read could hang as well.
+			serr = tailReadable(path)
+		}
+		if serr != nil {
+			return Probe{}, fmt.Errorf("ffprobe: %w: %w", err, serr)
+		}
 		return Probe{}, fmt.Errorf("ffprobe: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
-	// The duration below sizes playlists and windows: none from a read that
-	// failed (cutshort.go).
-	if err := said.err(); err != nil {
-		return Probe{}, fmt.Errorf("ffprobe: %w", err)
+	// The duration below sizes playlists and windows. A read that failed
+	// can have shortened it: where it comes from a header the probe fails;
+	// where it comes from the file's end, a bad place there that lasts must
+	// not refuse the title, so it plays by this probe, which is not kept.
+	unkept := said.err()
+	if unkept == nil {
+		unkept = endReadable(path)
 	}
-	if err := endReadable(path); err != nil {
-		return Probe{}, fmt.Errorf("ffprobe: %w", err)
+	if unkept != nil {
+		if !durationFromEnd(path) {
+			return Probe{}, fmt.Errorf("ffprobe: %w", unkept)
+		}
+		log.Printf("ffprobe %s: %v — played by this probe, not kept", filepath.Base(path), unkept)
 	}
 
 	var raw struct {
@@ -442,7 +467,7 @@ func RunFFprobe(ctx context.Context, ffprobeBin, path string) (Probe, error) {
 		return Probe{}, fmt.Errorf("ffprobe parse: %w", err)
 	}
 
-	p := Probe{Container: raw.Format.FormatName}
+	p := Probe{Container: raw.Format.FormatName, unkept: unkept != nil}
 	p.BitRate, _ = strconv.ParseInt(raw.Format.BitRate, 10, 64)
 	// Track the running per-kind index. ffmpeg's `-map 0:a:N` uses the
 	// audio-stream ordinal (0-based within audio streams), not the global

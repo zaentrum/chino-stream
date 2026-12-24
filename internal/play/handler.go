@@ -432,11 +432,8 @@ func (h *Handler) EmbeddedSubtitle(w http.ResponseWriter, r *http.Request) {
 		h.outsideRoots(w, r, itemID, path, fromPackage)
 		return
 	}
-	if _, err := os.Stat(clean); err != nil {
-		if h.noOriginal(w, r, itemID, fromPackage) {
-			return
-		}
-		http.Error(w, "file missing on filesystem", http.StatusNotFound)
+	if _, err := statSource(clean); err != nil {
+		h.unreadableOriginal(w, r, itemID, err, fromPackage)
 		return
 	}
 	if h.Live.On() {
@@ -688,6 +685,25 @@ func (h *Handler) noOriginal(w http.ResponseWriter, r *http.Request, itemID stri
 	return true
 }
 
+// unreadableOriginal answers a request for the item itemID whose original could
+// not be looked at (err). Gone from the storage: from its package (noOriginal),
+// else 404. The storage failing: from a package that can be read, else 502 as
+// for any failed read (sourceError) — a 404 would say the title was removed.
+func (h *Handler) unreadableOriginal(w http.ResponseWriter, r *http.Request, itemID string, err error, serve func(*source)) {
+	if storageError(err) {
+		if src, _ := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v")); src != nil {
+			serve(src)
+			return
+		}
+		sourceError(w, fmt.Errorf("%w: %w", errStorageRead, err))
+		return
+	}
+	if h.noOriginal(w, r, itemID, serve) {
+		return
+	}
+	http.Error(w, "file missing on filesystem", http.StatusNotFound)
+}
+
 // outsideRoots answers a request whose original, at path, lies outside the
 // media roots, which is never opened: with serve, from the item's package, as
 // for a missing original (noOriginal), and a warning in the log
@@ -704,8 +720,7 @@ func (h *Handler) outsideRoots(w http.ResponseWriter, r *http.Request, itemID, p
 	// registered at a path the stream service was not told to serve from.
 	// Returning 403 made it read as a permissions problem and sent people
 	// looking in entirely the wrong place.
-	http.Error(w, "this file is stored outside the configured media root — "+
-		"check MEDIA_ROOT on chino-stream", http.StatusInternalServerError)
+	http.Error(w, outsideRootsAnswer, http.StatusInternalServerError)
 }
 
 // Info returns the codec probe + dispatch decision as JSON so the player
@@ -795,16 +810,19 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := os.Stat(clean); err != nil {
-		if h.noOriginal(w, r, itemID, fromPackage) {
-			return
-		}
-		http.Error(w, "file missing on filesystem", http.StatusNotFound)
+	if _, err := statSource(clean); err != nil {
+		h.unreadableOriginal(w, r, itemID, err, fromPackage)
 		return
 	}
 	probe, err := RunFFprobe(r.Context(), h.FFprobeBin, clean)
 	if err != nil {
-		http.Error(w, "ffprobe: "+err.Error(), http.StatusBadGateway)
+		// err names the file, so it goes to the log only.
+		log.Printf("play/info %s: %v", itemID, err)
+		answer := "probe failed"
+		if errors.Is(err, errStorageRead) {
+			answer = "source read failed"
+		}
+		http.Error(w, answer, http.StatusBadGateway)
 		return
 	}
 	// /play/info is the first call the client makes — use its caps

@@ -713,7 +713,7 @@ func serveInitSegment(w http.ResponseWriter, r *http.Request, path string, retry
 	}
 	mu.Unlock()
 	if err != nil {
-		http.Error(w, "read failed: "+err.Error(), http.StatusInternalServerError)
+		readFailed(w, err)
 		return
 	}
 	if initVersionOf(data) == asked {
@@ -897,6 +897,13 @@ func servePackagedStaticRetry(w http.ResponseWriter, r *http.Request, path strin
 	servePackagedStaticTimed(w, r, path, retry, contentType, notFoundMsg)
 }
 
+// readFailed answers a packaged file that could not be read. err names it by
+// its whole path, so it goes to the log only.
+func readFailed(w http.ResponseWriter, err error) {
+	log.Printf("packaged: read failed: %v", err)
+	http.Error(w, "read failed", http.StatusInternalServerError)
+}
+
 // servePackagedStaticTimed is servePackagedStaticRetry, returning how long
 // reading the file from the storage took (0: it was in memory, or not read).
 func servePackagedStaticTimed(w http.ResponseWriter, r *http.Request, path string, retry func() string, contentType, notFoundMsg string) time.Duration {
@@ -943,7 +950,7 @@ func servePackagedStaticTimed(w http.ResponseWriter, r *http.Request, path strin
 	t0 := time.Now()
 	data, err := os.ReadFile(path)
 	if err != nil {
-		http.Error(w, "read failed: "+err.Error(), http.StatusInternalServerError)
+		readFailed(w, err)
 		return 0
 	}
 	read := time.Since(t0)

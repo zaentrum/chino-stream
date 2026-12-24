@@ -43,6 +43,16 @@ var storageErrnos = []syscall.Errno{syscall.EIO, syscall.ESTALE, syscall.ENOTCON
 // errStorageRead is a source the storage failed a read of: a passing failure.
 var errStorageRead = errors.New("the storage failed a read")
 
+// statSource is os.Stat for an original; a test stands in a storage that fails
+// it.
+var statSource = os.Stat
+
+// errOutsideRoots is an original outside the media roots.
+var errOutsideRoots = errors.New("outside the configured media root")
+
+// outsideRootsAnswer is what a request is told of one: no path of either side.
+const outsideRootsAnswer = "this file is stored outside the configured media root — check MEDIA_ROOT on chino-stream"
+
 // storageError says whether err is the storage failing: the file may well be
 // read at the next try. A file that is not there or may not be read is not.
 func storageError(err error) bool {
@@ -58,14 +68,22 @@ func storageError(err error) bool {
 }
 
 // sourceError answers a request whose source could not be resolved: 404, or
-// 502, as for a failed run, where the storage failed a read of it.
+// 502, as for a failed run, where the storage failed a read of it. The answer
+// names no file: err, which may, goes to the log.
 func sourceError(w http.ResponseWriter, err error) {
-	if errors.Is(err, errStorageRead) {
-		log.Printf("source: %v", err)
+	log.Printf("source: %v", err)
+	switch {
+	case errors.Is(err, errStorageRead):
 		http.Error(w, "source read failed", http.StatusBadGateway)
-		return
+	case errors.Is(err, errNotPlayable):
+		http.Error(w, errNotPlayable.Error(), http.StatusNotFound)
+	case errors.Is(err, errExtraNotFound):
+		http.Error(w, errExtraNotFound.Error(), http.StatusNotFound)
+	case errors.Is(err, errOutsideRoots):
+		http.Error(w, outsideRootsAnswer, http.StatusNotFound)
+	default:
+		http.Error(w, "source unavailable", http.StatusNotFound)
 	}
-	http.Error(w, err.Error(), http.StatusNotFound)
 }
 
 // maxMessage bounds a message line kept until its end.
@@ -100,8 +118,8 @@ func (m *toolMessages) Write(p []byte) (int, error) {
 
 // storageMessage is line when it is a message of a failed read, else "".
 func storageMessage(line []byte) string {
-	if s := strings.TrimSpace(string(line)); storageWords.MatchString(s) {
-		return s
+	if storageWords.Match(line) {
+		return string(line)
 	}
 	return ""
 }
@@ -131,21 +149,34 @@ type sourceFile interface {
 // openSource opens a source for the server's own reads (tests fail them).
 var openSource = func(path string) (sourceFile, error) { return os.Open(path) }
 
-// durationTail is how much of a file's end endReadable reads: what ffprobe
+// durationTail is how much of a file's end tailReadable reads: what ffprobe
 // reads there first for a duration.
 const durationTail = 256 << 10
 
-// endReadable is the server's own look at the end of src, where ffprobe takes
-// the duration of some containers from (MPEG-TS): with a read failing there it
-// reports a shorter one and says nothing of the storage. Only the storage
-// failing is an error.
-func endReadable(src string) error {
+// durationFromEnd says whether ffprobe takes src's duration from its end (an
+// MPEG-TS), rather than from a header, which the other containers have.
+func durationFromEnd(src string) bool {
 	switch strings.ToLower(filepath.Ext(src)) {
 	case ".mkv", ".webm", ".mp4", ".m4v", ".mov", ".avi":
-		// The duration is written in the container: an end that cannot
-		// be read changes nothing of it, and the title plays up to there.
+		return false
+	}
+	return true
+}
+
+// endReadable is the server's own look at the end of src, where the duration
+// comes from it (durationFromEnd): with a read failing there ffprobe reports a
+// shorter one and says nothing of the storage. A header's duration is not
+// changed by an end that cannot be read, and such a title plays up to there.
+func endReadable(src string) error {
+	if !durationFromEnd(src) {
 		return nil
 	}
+	return tailReadable(src)
+}
+
+// tailReadable reads the last durationTail bytes of src. Only the storage
+// failing is an error.
+func tailReadable(src string) error {
 	err := func() error {
 		f, err := openSource(src)
 		if err != nil {

@@ -251,27 +251,34 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 	outside := false
 	if err == nil {
 		clean, ok := underMediaRoot(h.MediaRoot, path)
-		if !ok {
+		st, statErr := statSource(clean)
+		switch {
+		case storageError(statErr):
+			// Neither a missing file nor one outside the root (a link that
+			// cannot be followed looks like that): a passing failure of the
+			// storage, answered as one (sourceError).
+			err = fmt.Errorf("%w: %w", errStorageRead, statErr)
+		case !ok:
 			// Name both sides. This message was the only symptom of a
 			// misconfiguration that made playback impossible for every asset,
 			// and it said neither which path nor which root.
 			outside, err = true, fmt.Errorf(
-				"asset path %q is outside the configured media root %q — "+
-					"chino-stream cannot open it", clean, filepath.Clean(h.MediaRoot))
-		} else {
-			st, statErr := os.Stat(clean)
-			if statErr == nil {
-				if p, ok := lookupProbe(clean, st.ModTime()); ok {
-					return &source{key: itemID, file: clean, probe: p}, nil
-				}
-				probe, err := RunFFprobe(ctx, h.FFprobeBin, clean)
-				if err != nil {
-					return nil, err
-				}
-				storeProbe(clean, st.ModTime(), probe)
-				return &source{key: itemID, file: clean, probe: &probe}, nil
-			}
+				"asset path %q is %w %q — chino-stream cannot open it",
+				clean, errOutsideRoots, filepath.Clean(h.MediaRoot))
+		case statErr != nil:
 			err = statErr
+		default:
+			if p, ok := lookupProbe(clean, st.ModTime()); ok {
+				return &source{key: itemID, file: clean, probe: p}, nil
+			}
+			probe, err := RunFFprobe(ctx, h.FFprobeBin, clean)
+			if err != nil {
+				return nil, err
+			}
+			if !probe.unkept {
+				storeProbe(clean, st.ModTime(), probe)
+			}
+			return &source{key: itemID, file: clean, probe: &probe}, nil
 		}
 	}
 	// No original to read: the package.
@@ -282,7 +289,7 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 			outsideWarnings.outside(itemID, path, h.MediaRoot)
 		}
 		return src, nil
-	case notPlayable && !outside:
+	case notPlayable && !outside && !errors.Is(err, errStorageRead):
 		return nil, errNotPlayable
 	}
 	return nil, err

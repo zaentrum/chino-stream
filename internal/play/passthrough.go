@@ -242,10 +242,11 @@ func probeDurationMs(ctx context.Context, ffprobeBin, src string) (int64, error)
 	said := &toolMessages{}
 	cmd.Stderr = said
 	out, err := cmd.Output()
-	if err != nil {
-		return 0, err
+	// A read the storage failed is that failure, however ffprobe ended.
+	if serr := said.err(); serr != nil {
+		return 0, serr
 	}
-	if err := said.err(); err != nil {
+	if err != nil {
 		return 0, err
 	}
 	if err := endReadable(src); err != nil {
@@ -279,7 +280,7 @@ func probeDurationMs(ctx context.Context, ffprobeBin, src string) (int64, error)
 // playback.
 func probeKeyframes(ctx context.Context, ffprobeBin, src string, rate int64) ([]float64, error) {
 	kf, err := runKeyframes(ctx, ffprobeBin, src, rate, true)
-	if rate > 0 || storageError(err) || ctx.Err() != nil || err == nil && len(kf) > 0 {
+	if rate > 0 || storageError(err) || err == nil && len(kf) > 0 {
 		return kf, err
 	}
 	return runKeyframes(ctx, ffprobeBin, src, rate, false)
@@ -325,12 +326,14 @@ func runKeyframes(ctx context.Context, ffprobeBin, src string, rate int64, piped
 		lowestPriority(cmd.Process.Pid)
 	}
 	// A failed read of the file fed to it is Wait's error when ffprobe
-	// itself ended well.
-	if err := cmd.Wait(); err != nil {
-		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	// itself ended well; one ffprobe says it had is that failure, however
+	// it ended.
+	err := cmd.Wait()
+	if serr := said.err(); serr != nil {
+		return nil, serr
 	}
-	if err := said.err(); err != nil {
-		return nil, err
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	out := stdout.Bytes()
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
