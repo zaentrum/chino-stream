@@ -300,6 +300,16 @@ func splitDV(vse *mp4.VisualSampleEntryBox) (*mp4.VisualSampleEntryBox, *dvRecor
 	return &plain, dv
 }
 
+// VideoCodecs is the CODECS entry of a visual sample entry, from its
+// configuration box; "" when that names none.
+func VideoCodecs(vse *mp4.VisualSampleEntryBox) string {
+	c, err := videoCodecs(vse)
+	if err != nil {
+		return ""
+	}
+	return c
+}
+
 // videoCodecs is the CODECS entry of a visual sample entry, from its
 // configuration box.
 func videoCodecs(vse *mp4.VisualSampleEntryBox) (string, error) {

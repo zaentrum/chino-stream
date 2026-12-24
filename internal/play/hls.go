@@ -145,7 +145,7 @@ const windowSize = 10
 // audio downmix toggle, etc.). The version is suffixed onto the
 // cache key in cachePath, so a bump shifts cold-rebuild responsibility
 // to ffmpeg without manual disk cleanup.
-const copyPipelineVersion = "v3"
+const copyPipelineVersion = "v4"
 
 // subPipelineVersion mirrors copyPipelineVersion for the embedded
 // subtitle .vtt extracts. Bump on ffmpeg flag changes that affect
@@ -351,37 +351,34 @@ func storeProbe(path string, mtime time.Time, probe Probe) {
 	probeCacheMu.Unlock()
 }
 
-// warmCopy kicks off the per-segment plan + init.mp4 generation for an
-// item that the master decided would route through /copy/. Run in a
-// goroutine from Master() so the client's follow-up /copy/index.m3u8
-// and /copy/init.mp4 fetches find the work already done. Uses
-// context.Background() because the original request will return long
-// before the warm finishes.
+// warmCopy kicks off the plan + init.mp4 for an item that the master decided
+// would route through /copy/. Run in a goroutine from Master() so the client's
+// follow-up /copy/index.m3u8 and /copy/init.mp4 fetches find the work already
+// done. Uses context.Background() because the original request will return
+// long before the warm finishes.
 //
-// 3-minute timeout: the keyframe extraction via mp4ff is sub-second
-// even for 4 GB remuxes, and the init.mp4 ffmpeg run is ~200 ms, so 3
-// min is plenty of headroom. Set high enough that an NFS hiccup on
-// the first read of a cold file doesn't kill the warm prematurely.
-//
-// A live session's (live) is the Go remux's: the original indexed and its
-// init cached (passthrough.go).
+// 3-minute timeout: an MP4's sample tables are read in under a second, and
+// ffmpeg's copy of another container's first segment is a matter of seconds.
+// Set high enough that an NFS hiccup on the first read of a cold file doesn't
+// kill the warm prematurely. A live session's (live) is the Go remux's alone.
 func (h *HLSHandler) warmCopy(src *source, live bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	if live {
-		if _, err := h.liveCopyInit(ctx, src); err != nil {
-			log.Printf("warmCopy live %s: %v", src.key, err)
-		}
-		return
-	}
 	ctx = withWarmContext(ctx)
-	if _, err := h.loadOrBuildPlan(ctx, src.key, src.file); err != nil {
-		log.Printf("warmCopy plan %s: %v", src.key, err)
-		return
-	}
 	initPath := h.cachePath(src.key, "copy-"+copyPipelineVersion, "init")
-	if err := h.ensurePassthroughInit(ctx, src.file, initPath); err != nil {
-		log.Printf("warmCopy init %s: %v", src.key, err)
+	ix, err := h.goCopy(src, live)
+	switch {
+	case err != nil:
+	case ix != nil:
+		err = h.goCopyInit(ctx, ix, initPath)
+	default:
+		var plan *passPlan
+		if plan, err = h.loadOrBuildPlan(ctx, src); err == nil {
+			err = h.ensurePassthroughInit(ctx, src, plan, initPath)
+		}
+	}
+	if err != nil {
+		log.Printf("warmCopy %s: %v", src.key, err)
 	}
 }
 
@@ -739,7 +736,13 @@ func (h *HLSHandler) serveOnTheFlyMaster(w http.ResponseWriter, r *http.Request,
 	// the source's size and bitrate, a transcode rung at the size it
 	// encodes (rung.go — the encoder uses the same geometry).
 	if useCopy {
-		sb.WriteString(fallbackStreamInf(probe, ql, 0, true, live, "") + "\n")
+		line := fallbackStreamInf(probe, ql, 0, true, live, "")
+		// An MP4's copy has the file's own sample entry in its init: the
+		// variant names that one (hev1 is not hvc1, High is not every level).
+		if ix := sourceCopyIndex(src); ix != nil && ix.codec != "" {
+			line = withVideoCodec(line, ix.codec)
+		}
+		sb.WriteString(line + "\n")
 		sb.WriteString(fmt.Sprintf("copy/index.m3u8%s\n", q))
 	} else {
 		// Transcode variant — single rung matching ?q=.

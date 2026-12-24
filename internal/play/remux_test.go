@@ -151,20 +151,20 @@ func TestLiveStreamCopyIsRemuxedInGo(t *testing.T) {
 	}
 }
 
-// The Go remux's plan of a progressive original is the ffmpeg path's: the
-// same keyframes (mp4ff's), grouped alike, the probe's duration.
+// The Go remux's plan of a progressive original is the plan made for ffmpeg's
+// path: the same keyframes (mp4ff's), grouped alike, the probe's duration.
 func TestCopyRemuxPlanIsTheFFmpegPaths(t *testing.T) {
 	ffmpeg, ffprobe := realFFmpeg(t)
 	_, file := copyOriginal(t, ffmpeg, false)
-	want, err := buildPassPlan(context.Background(), ffprobe, file, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
 	probe, err := RunFFprobe(context.Background(), ffprobe, file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ix, err := buildCopyIndex(file, probe.DurationMs)
+	want, err := buildPassPlan(context.Background(), ffprobe, file, 0, probe.StartTimeNs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ix, err := buildCopyIndex(file, probe.DurationMs, probe.StartTimeNs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,34 +209,14 @@ func TestCopyRemuxPlanIsTheFFmpegPaths(t *testing.T) {
 	}
 }
 
-// LIVE_WORKER_MODE shadow, with a real ffmpeg: the Go remuxes are checked
-// against what ffmpeg served — the stream copy's segments hold its video
-// samples, a package's audio segments as many AAC frames as ffmpeg's
-// re-encode of the rendition.
+// LIVE_WORKER_MODE shadow, with a real ffmpeg: the Go remux of a package's
+// audio is checked against what ffmpeg served — as many AAC frames as
+// ffmpeg's re-encode of the rendition. (The stream copy of an MP4 is the Go
+// remux in every mode: there is nothing of ffmpeg's to check it against.)
 func TestLiveShadowChecksTheRemuxesAgainstFFmpeg(t *testing.T) {
-	ffmpeg, ffprobe := realFFmpeg(t)
+	ffmpeg, _ := realFFmpeg(t)
 	logs := captureLog(t)
-	root, file := copyOriginal(t, ffmpeg, false)
 	fw := newFakeWorker(t)
-	h := &HLSHandler{Catalog: fakeKatalog(t, file), MediaRoot: root, FFmpegBin: ffmpeg, FFprobeBin: ffprobe, CacheDir: t.TempDir(),
-		Live: fw.live(LiveWorkerShadow)}
-	quiesce(t, h)
-	copyOK := testutil.ToFloat64(metrics.LiveWorkerShadow.WithLabelValues("copy", "ok"))
-	if w := get(h, "/api/play/i1/copy/init.mp4?caps=avc,aac"); w.Code != 200 {
-		t.Fatalf("copy init: %d %q", w.Code, w.Body)
-	}
-	// The first segment: ffmpeg's -t cut keeps two frames past the next
-	// keyframe, within the check's tolerance. (Past it, an ffmpeg that counts
-	// -t from zero under -copyts writes two frames a segment: what the check
-	// is there to find.)
-	if w := get(h, "/api/play/i1/copy/0.m4s?caps=avc,aac"); w.Code != 200 {
-		t.Fatalf("copy segment: %d %q", w.Code, w.Body)
-	}
-	settle(t, h.Live)
-	if got := testutil.ToFloat64(metrics.LiveWorkerShadow.WithLabelValues("copy", "ok")); got != copyOK+1 {
-		t.Errorf("copy checks ok: %v more, want 1\n%s", got-copyOK, logs)
-	}
-
 	aac, err := DetectAACEncoder(context.Background(), ffmpeg)
 	if err != nil {
 		t.Skip(err)
@@ -264,7 +244,7 @@ func TestLiveShadowChecksTheRemuxesAgainstFFmpeg(t *testing.T) {
 func TestCopyRemuxSegmentShape(t *testing.T) {
 	ffmpeg, _ := realFFmpeg(t)
 	_, file := copyOriginal(t, ffmpeg, false)
-	ix, err := buildCopyIndex(file, 20000)
+	ix, err := buildCopyIndex(file, 20000, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

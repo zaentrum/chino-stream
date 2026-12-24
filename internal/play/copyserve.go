@@ -217,12 +217,12 @@ func (h *HLSHandler) queuePassPlan(src *source) {
 	if err != nil {
 		return
 	}
-	key, file := src.key, src.file
+	key, file, origin := src.key, src.file, src.probe.StartTimeNs
 	j := copyScanJob{path: file, size: st.Size(), mtime: st.ModTime(), dir: h.indexDir()}
 	j.passPlan = func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		plan, err := h.loadOrBuildPlanAt(ctx, key, file, copyScanRate)
+		plan, err := h.loadOrBuildPlanAt(ctx, key, file, origin, copyScanRate)
 		if err != nil {
 			log.Printf("stream copy plan of %s: %v — the encode path for %v", src.label(), err, passPlanRetry)
 			h.passPlanFails.Store(file, time.Now().Add(passPlanRetry))

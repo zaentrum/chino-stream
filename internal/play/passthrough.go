@@ -22,16 +22,20 @@ import (
 	"github.com/zaentrum/chino-stream/internal/metrics"
 )
 
-// Stream-copy passthrough for legacy on-demand items whose codecs are
-// already browser-compatible. ffmpeg still runs, but with `-c copy` —
-// no re-encode, just container repackaging into CMAF segments. CPU
-// cost drops by ~95 % vs the libx264 transcode rung, and the bytes
-// the browser decodes are the source bytes verbatim.
+// Stream-copy passthrough for on-demand items whose codecs are already
+// browser-compatible: nothing is re-encoded, the video and the first audio
+// track are repackaged into CMAF segments of one rendition, so the bytes the
+// browser decodes are the source bytes.
 //
-// Segment boundaries align with source IDRs: a one-time `ffprobe
-// -skip_frame nokey` enumerates keyframe positions and we group them
-// into ≥ passTargetSec chunks. Plan + segments are cached on disk just
-// like the transcode pipeline, so warm hits are pure file IO.
+// The plan groups the source's keyframes into segments of at least
+// passTargetSec, its times the presentation from the source's start. Segment
+// n holds the video from its keyframe to the next one's, in decode order, and
+// the audio presented in that span. An MP4 is cut in Go from its sample
+// tables (remuxcopy.go); any other container by copying a range around the
+// segment with ffmpeg and cutting that the same way (copycut.go). ffmpeg
+// cannot cut a segment out by itself: its copy ends each track by decode time,
+// keeps what it read before the keyframe asked for, and puts a segment's
+// place in time in its own run's header, not in the segment.
 
 // passTargetSec is the target minimum segment duration. The last
 // keyframe before this threshold rolls into the previous segment;
@@ -49,17 +53,18 @@ type passPlan struct {
 	Segments   []passSegment `json:"segments"`
 }
 
-// loadOrBuildPlan returns the cached segment plan for itemID, building
-// one via ffprobe on a miss. The plan is small (~few KB per movie) so
-// we just JSON-encode it next to the segment cache.
-func (h *HLSHandler) loadOrBuildPlan(ctx context.Context, itemID, src string) (*passPlan, error) {
-	return h.loadOrBuildPlanAt(ctx, itemID, src, 0)
+// loadOrBuildPlan returns the cached segment plan of src, building one on a
+// miss. The plan is small (~few KB per movie) so we just JSON-encode it next
+// to the segment cache.
+func (h *HLSHandler) loadOrBuildPlan(ctx context.Context, src *source) (*passPlan, error) {
+	return h.loadOrBuildPlanAt(ctx, src.key, src.file, src.probe.StartTimeNs, 0)
 }
 
-// loadOrBuildPlanAt is loadOrBuildPlan reading an original without sample
-// tables through at rate bytes/s for its keyframes, its ffprobe at the
-// lowest CPU priority (0: as fast as it goes).
-func (h *HLSHandler) loadOrBuildPlanAt(ctx context.Context, itemID, src string, rate int64) (*passPlan, error) {
+// loadOrBuildPlanAt is loadOrBuildPlan of the file src of the item itemID,
+// which starts at originNs, reading an original without sample tables through
+// at rate bytes/s for its keyframes, its ffprobe at the lowest CPU priority
+// (0: as fast as it goes).
+func (h *HLSHandler) loadOrBuildPlanAt(ctx context.Context, itemID, src string, originNs, rate int64) (*passPlan, error) {
 	planPath := h.cachePath(itemID, "copy-"+copyPipelineVersion, "plan")
 	if b, err := os.ReadFile(planPath); err == nil {
 		var p passPlan
@@ -88,7 +93,7 @@ func (h *HLSHandler) loadOrBuildPlanAt(ctx context.Context, itemID, src string, 
 			}
 		}
 	}
-	plan, err := buildPassPlan(ctx, h.FFprobeBin, src, rate)
+	plan, err := buildPassPlan(ctx, h.FFprobeBin, src, rate, originNs)
 	if err != nil {
 		return nil, err
 	}
@@ -102,20 +107,19 @@ func (h *HLSHandler) loadOrBuildPlanAt(ctx context.Context, itemID, src string, 
 	return plan, nil
 }
 
-// buildPassPlan enumerates the video keyframes in src and groups them
-// into segments of ≥ passTargetSec. The final segment runs to EOF.
+// buildPassPlan enumerates the video keyframes in src, which starts at
+// originNs, and groups them into segments of ≥ passTargetSec. The first
+// segment starts at 0, the last runs to EOF.
 //
 // Keyframe extraction prefers the in-memory mp4ff path which reads the
-// MP4 stss + stts boxes directly (~100 ms for a 4 GB remux). ffprobe
-// fallback exists for non-MP4 containers but the on-demand /copy/ path
-// is only viable when ffmpeg can stream-copy from the source, so in
-// practice nearly everything that lands here is .mp4 / .m4v / .mov.
-func buildPassPlan(ctx context.Context, ffprobeBin, src string, rate int64) (*passPlan, error) {
+// MP4 sample tables directly (~100 ms for a 4 GB remux). ffprobe is the
+// fallback for every other container.
+func buildPassPlan(ctx context.Context, ffprobeBin, src string, rate, originNs int64) (*passPlan, error) {
 	durMs, err := probeDurationMs(ctx, ffprobeBin, src)
 	if err != nil {
 		return nil, fmt.Errorf("probe duration: %w", err)
 	}
-	kf, err := keyframesViaMp4ff(src)
+	kf, err := keyframesViaMp4ff(src, originNs)
 	if storageError(err) {
 		// ffprobe would read what it can and say nothing.
 		return nil, fmt.Errorf("keyframes: %w", err)
@@ -126,6 +130,9 @@ func buildPassPlan(ctx context.Context, ffprobeBin, src string, rate int64) (*pa
 		if err != nil {
 			return nil, fmt.Errorf("probe keyframes: %w", err)
 		}
+		for i := range kf {
+			kf[i] -= float64(originNs) / 1e9
+		}
 	}
 	if len(kf) == 0 {
 		return nil, fmt.Errorf("source has no detectable keyframes")
@@ -134,16 +141,22 @@ func buildPassPlan(ctx context.Context, ffprobeBin, src string, rate int64) (*pa
 	return &passPlan{DurationMs: durMs, Segments: segs}, nil
 }
 
-// groupKeyframes groups the keyframe times kf (seconds, ascending, at least
-// one) into the plan's segments: each from a keyframe to the first one at
-// least passTargetSec after it, the last to the end of a source of durMs.
-// starts holds each segment's keyframe, an index of kf. The Go remux of the
-// stream copy groups its keyframes alike (remuxcopy.go).
+// groupKeyframes groups the keyframe times kf (seconds from the source's
+// start, ascending, at least one) into the plan's segments: each from a
+// keyframe to the first one at least passTargetSec after it, the first from 0,
+// the last to the end of a source of durMs. starts holds each segment's
+// keyframe, an index of kf. The Go remux of the stream copy groups its
+// keyframes alike (remuxcopy.go).
 func groupKeyframes(kf []float64, durMs int64) (segs []passSegment, starts []int) {
 	durSec := float64(durMs) / 1000.0
 	segs = make([]passSegment, 0, len(kf)/2+1)
-	lastStart, lastIdx := kf[0], 0
-	for i := 1; i < len(kf); i++ {
+	// Of keyframes before the start, the last: an edit list starts there.
+	first := 0
+	for first+1 < len(kf) && kf[first+1] <= 0 {
+		first++
+	}
+	lastStart, lastIdx := kf[first], first
+	for i := first + 1; i < len(kf); i++ {
 		if kf[i]-lastStart >= passTargetSec {
 			segs = append(segs, passSegment{StartSec: lastStart, DurSec: kf[i] - lastStart})
 			starts = append(starts, lastIdx)
@@ -154,18 +167,18 @@ func groupKeyframes(kf []float64, durMs int64) (segs []passSegment, starts []int
 		segs = append(segs, passSegment{StartSec: lastStart, DurSec: durSec - lastStart})
 		starts = append(starts, lastIdx)
 	}
+	if len(segs) > 0 {
+		segs[0] = passSegment{DurSec: segs[0].StartSec + segs[0].DurSec}
+	}
 	return segs, starts
 }
 
-// keyframesViaMp4ff reads keyframe timestamps from the MP4 sample
-// tables directly: stss lists the 1-based sample numbers that are
-// keyframes, stts gives a run-length-encoded sample-to-duration table,
-// mdhd carries the track timescale. DecModeLazyMdat tells mp4ff to
-// skip reading the mdat payload (which is the entire video bitstream —
-// gigabytes), so this finishes in O(moov size) instead of O(file size).
-// On a 4 GB HEVC remux this runs in ~100 ms vs ~20 s for the ffprobe
-// -show_packets path.
-func keyframesViaMp4ff(src string) ([]float64, error) {
+// keyframesViaMp4ff reads the times an MP4's keyframes are presented at, from
+// the source's start at originNs, out of its sample tables. DecModeLazyMdat
+// tells mp4ff to skip reading the mdat payload (which is the entire video
+// bitstream — gigabytes), so this finishes in O(moov size) instead of O(file
+// size).
+func keyframesViaMp4ff(src string, originNs int64) ([]float64, error) {
 	f, err := openSource(src)
 	if err != nil {
 		return nil, err
@@ -175,60 +188,22 @@ func keyframesViaMp4ff(src string) ([]float64, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mp4 decode: %w", err)
 	}
-	if mf.Moov == nil {
+	if mf.Moov == nil || mf.Moov.Mvhd == nil {
 		return nil, errors.New("no moov")
 	}
-	for _, trak := range mf.Moov.Traks {
-		if trak.Mdia == nil || trak.Mdia.Hdlr == nil || trak.Mdia.Hdlr.HandlerType != "vide" {
-			continue
-		}
-		if trak.Mdia.Minf == nil || trak.Mdia.Minf.Stbl == nil {
-			continue
-		}
-		stbl := trak.Mdia.Minf.Stbl
-		if stbl.Stss == nil {
-			return nil, errors.New("video track has no stss (every frame would be a sync sample — fragmented MP4?)")
-		}
-		if stbl.Stts == nil || trak.Mdia.Mdhd == nil {
-			return nil, errors.New("missing stts/mdhd")
-		}
-		ts := float64(trak.Mdia.Mdhd.Timescale)
-		if ts == 0 {
-			return nil, errors.New("zero timescale")
-		}
-		// Build cumulative time table: sampleStart[i] = total ticks
-		// up to and including the start of sample i (0-based).
-		// stts SampleCount[k] consecutive samples share SampleDelta[k].
-		var totalSamples uint32
-		for _, c := range stbl.Stts.SampleCount {
-			totalSamples += c
-		}
-		sampleStart := make([]uint64, totalSamples)
-		var cum uint64
-		idx := uint32(0)
-		for k := 0; k < len(stbl.Stts.SampleCount); k++ {
-			count := stbl.Stts.SampleCount[k]
-			delta := uint64(stbl.Stts.SampleTimeDelta[k])
-			for i := uint32(0); i < count; i++ {
-				sampleStart[idx] = cum
-				cum += delta
-				idx++
-			}
-		}
-		out := make([]float64, 0, len(stbl.Stss.SampleNumber))
-		for _, sn := range stbl.Stss.SampleNumber {
-			si := int(sn) - 1 // stss is 1-based
-			if si < 0 || si >= len(sampleStart) {
-				continue
-			}
-			out = append(out, float64(sampleStart[si])/ts)
-		}
-		if len(out) == 0 {
-			return nil, errors.New("stss empty")
-		}
-		return out, nil
+	vt, _ := copyTraks(mf.Moov)
+	if vt == nil {
+		return nil, errors.New("no video track")
 	}
-	return nil, errors.New("no video track")
+	video, err := copyTrackOf(mf, vt, 1, originNs)
+	if err != nil {
+		return nil, err
+	}
+	kf, _ := video.keyframes()
+	if len(kf) == 0 {
+		return nil, errors.New("no keyframe")
+	}
+	return kf, nil
 }
 
 // probeDurationMs reads the format duration via a small ffprobe call.
@@ -375,9 +350,41 @@ func (h *HLSHandler) copySource(w http.ResponseWriter, r *http.Request) *source 
 	return src
 }
 
+// goCopy is the index the Go remux copies the original of src from, nil when
+// ffmpeg copies it: not an ISO media file, or one mp4ff cannot index — which a
+// session pinned to the Go remux is not (liveSession), so that is its error.
+// A read the storage failed is an error too: the two makers' segments are not
+// mixed in one session over it.
+func (h *HLSHandler) goCopy(src *source, pinned bool) (*copyIndex, error) {
+	var ix *copyIndex
+	err := errors.New("not an ISO media file")
+	if isoBMFF(src.probe.Container) {
+		ix, err = loadCopyIndex(src.file, src.probe.DurationMs, src.probe.StartTimeNs)
+	}
+	switch {
+	case err == nil && len(ix.plan.Segments) > 0:
+		return ix, nil
+	case err == nil:
+		err = errors.New("no segment in the plan")
+	}
+	if pinned || transientCopyError(err) {
+		return nil, err
+	}
+	return nil, nil
+}
+
+// copyPlan is the plan of the stream copy of src: the Go remux's ix, else the
+// one kept or made for ffmpeg.
+func (h *HLSHandler) copyPlan(ctx context.Context, src *source, ix *copyIndex) (*passPlan, error) {
+	if ix != nil {
+		return ix.plan, nil
+	}
+	return h.loadOrBuildPlan(ctx, src)
+}
+
 // PassthroughPlaylist serves the single-rendition media playlist for a
 // stream-copy passthrough. EXTINF durations come from the source's
-// actual IDR spacing because -c copy can't re-time samples.
+// actual keyframe spacing because a copy can't re-time samples.
 func (h *HLSHandler) PassthroughPlaylist(w http.ResponseWriter, r *http.Request) {
 	src := h.copySource(w, r)
 	if src == nil {
@@ -385,15 +392,9 @@ func (h *HLSHandler) PassthroughPlaylist(w http.ResponseWriter, r *http.Request)
 	}
 	itemID := src.key
 	var plan *passPlan
-	var err error
-	if h.pinned(r) {
-		// The Go remux's plan: the same keyframes, grouped alike.
-		var ix *copyIndex
-		if ix, err = loadCopyIndex(src.file, src.probe.DurationMs); err == nil {
-			plan = ix.plan
-		}
-	} else {
-		plan, err = h.loadOrBuildPlan(r.Context(), itemID, src.file)
+	ix, err := h.goCopy(src, h.pinned(r))
+	if err == nil {
+		plan, err = h.copyPlan(r.Context(), src, ix)
 	}
 	if err != nil {
 		log.Printf("passthrough plan %s: %v", itemID, err)
@@ -427,28 +428,27 @@ func (h *HLSHandler) PassthroughPlaylist(w http.ResponseWriter, r *http.Request)
 	_, _ = w.Write([]byte(sb.String()))
 }
 
-// PassthroughInit serves the CMAF init segment for the copy rendition.
-// Produced once by a tiny ffmpeg run (-t 0.05 -c copy) that emits a
-// valid init.mp4 with codec configs derived from the source's avcC /
-// esds boxes.
+// PassthroughInit serves the CMAF init segment for the copy rendition: the
+// sample entries of the source's video and first audio track.
 func (h *HLSHandler) PassthroughInit(w http.ResponseWriter, r *http.Request) {
 	src := h.copySource(w, r)
 	if src == nil {
 		return
 	}
 	itemID := src.key
-	if h.pinned(r) {
-		initPath, err := h.liveCopyInit(r.Context(), src)
-		if err != nil {
-			log.Printf("passthrough init %s (live): %v", itemID, err)
-			http.Error(w, "init failed", http.StatusBadGateway)
-			return
-		}
-		h.serveCached(w, r, initPath, "video/mp4")
-		return
-	}
 	initPath := h.cachePath(itemID, "copy-"+copyPipelineVersion, "init")
-	if err := h.ensurePassthroughInit(r.Context(), src.file, initPath); err != nil {
+	ix, err := h.goCopy(src, h.pinned(r))
+	switch {
+	case err != nil:
+	case ix != nil:
+		err = h.goCopyInit(r.Context(), ix, initPath)
+	default:
+		var plan *passPlan
+		if plan, err = h.loadOrBuildPlan(r.Context(), src); err == nil {
+			err = h.ensurePassthroughInit(r.Context(), src, plan, initPath)
+		}
+	}
+	if err != nil {
 		log.Printf("passthrough init %s: %v", itemID, err)
 		http.Error(w, "init failed", http.StatusBadGateway)
 		return
@@ -456,99 +456,29 @@ func (h *HLSHandler) PassthroughInit(w http.ResponseWriter, r *http.Request) {
 	h.serveCached(w, r, initPath, "video/mp4")
 }
 
-// liveCopyInit makes the init of the Go remux of the stream copy of src be in
-// the cache ("copy-lw1"), and returns its path.
-func (h *HLSHandler) liveCopyInit(ctx context.Context, src *source) (string, error) {
-	path := h.cachePath(src.key, "copy"+liveSuffix, "init")
+// goCopyInit makes the init of the Go remux ix be in the cache at path.
+func (h *HLSHandler) goCopyInit(ctx context.Context, ix *copyIndex, path string) error {
 	err := h.ensureCached(ctx, path, func(w io.Writer) error {
-		ix, err := loadCopyIndex(src.file, src.probe.DurationMs)
-		if err != nil {
-			return err
-		}
-		_, err = w.Write(ix.init)
+		_, err := w.Write(ix.init)
 		return err
 	})
 	countRemux("copy-init", err)
-	return path, err
+	return err
 }
 
-// liveCopySegment makes plan segment seg of the Go remux of the stream copy of
-// src be in the cache, and returns its path.
-func (h *HLSHandler) liveCopySegment(ctx context.Context, src *source, ix *copyIndex, seg int) (string, error) {
-	path := h.cachePath(src.key, "copy"+liveSuffix, strconv.Itoa(seg))
-	err := h.ensureCached(ctx, path, func(w io.Writer) error {
-		t0 := time.Now()
-		b, err := ix.segment(seg)
-		if err != nil {
-			return err
-		}
-		if seg < len(ix.plan.Segments) {
-			metrics.ObserveSegment("copy", time.Since(t0), ix.plan.Segments[seg].DurSec)
-		}
-		_, err = w.Write(b)
-		return err
-	})
-	countRemux("copy-segment", err)
-	return path, err
+// madeCopy is a copy segment as it was made: its bytes, the time its last
+// frame ends at, and whether the source gave less than the segment holds (bad
+// data, a cut file).
+type madeCopy struct {
+	body []byte
+	end  float64
+	cut  bool
 }
 
-func (h *HLSHandler) ensurePassthroughInit(ctx context.Context, src, initPath string) error {
-	if statOK(initPath) {
-		return nil
-	}
-	mu := h.lockFor("copyinit/" + initPath)
-	mu.Lock()
-	defer mu.Unlock()
-	if statOK(initPath) {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(initPath), 0o755); err != nil {
-		return err
-	}
-	tmpDir, err := os.MkdirTemp(filepath.Dir(initPath), "passinit-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmpDir)
-	// True passthrough: -c copy on both tracks. The caller (Master)
-	// only routes here when the dispatch decided the audio is also
-	// browser-OK at the client's reported channel count; multichannel
-	// AAC and AC-3/EAC-3/DTS sources are remux, which takes the window
-	// transcoder instead (video re-encoded too, see Master).
-	args := []string{
-		"-y", "-hide_banner", "-loglevel", "warning",
-		"-ss", "0",
-		"-i", src,
-		"-t", "0.05",
-		"-map", "0:v:0", "-map", "0:a:0",
-		"-c", "copy",
-		"-f", "hls",
-		"-hls_segment_type", "fmp4",
-		"-hls_time", "6",
-		"-hls_playlist_type", "vod",
-		"-hls_list_size", "0",
-		"-hls_flags", "independent_segments+temp_file",
-		"-hls_fmp4_init_filename", "init.mp4",
-		"-hls_segment_filename", filepath.Join(tmpDir, "seg_%d.m4s"),
-		filepath.Join(tmpDir, "playlist.m3u8"),
-	}
-	if _, err := h.runFFmpeg(ctx, args, "passthrough-init "+filepath.Base(src)); err != nil {
-		return err
-	}
-	produced := filepath.Join(tmpDir, "init.mp4")
-	if !statOK(produced) {
-		return fmt.Errorf("ffmpeg produced no init.mp4 for %s", src)
-	}
-	return os.Rename(produced, initPath)
-}
-
-// PassthroughSegment serves segment N from the plan. Cache miss runs
-// one ffmpeg with -ss/-t/-c copy targeting that segment's exact
-// keyframe range — no encoding work, just demuxing + repackaging.
+// PassthroughSegment serves segment N from the plan, made unless it is in the
+// cache.
 func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) {
-	itemID := chi.URLParam(r, "itemId")
-	segStr := chi.URLParam(r, "seg")
-	seg, err := strconv.Atoi(segStr)
+	seg, err := strconv.Atoi(chi.URLParam(r, "seg"))
 	if err != nil || seg < 0 {
 		http.Error(w, "bad segment", http.StatusBadRequest)
 		return
@@ -557,28 +487,12 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 	if src == nil {
 		return
 	}
-	itemID = src.key
-	if h.pinned(r) {
-		ix, err := loadCopyIndex(src.file, src.probe.DurationMs)
-		if err != nil {
-			log.Printf("passthrough plan %s (live): %v", itemID, err)
-			http.Error(w, "plan failed", http.StatusBadGateway)
-			return
-		}
-		if seg >= len(ix.plan.Segments) {
-			http.Error(w, "segment past end", http.StatusNotFound)
-			return
-		}
-		path, err := h.liveCopySegment(r.Context(), src, ix, seg)
-		if err != nil {
-			log.Printf("passthrough seg %s/%d (live): %v", itemID, seg, err)
-			http.Error(w, "segment failed", http.StatusBadGateway)
-			return
-		}
-		h.serveCached(w, r, path, "video/iso.segment")
-		return
+	itemID := src.key
+	var plan *passPlan
+	ix, err := h.goCopy(src, h.pinned(r))
+	if err == nil {
+		plan, err = h.copyPlan(r.Context(), src, ix)
 	}
-	plan, err := h.loadOrBuildPlan(r.Context(), itemID, src.file)
 	if err != nil {
 		log.Printf("passthrough plan %s: %v", itemID, err)
 		http.Error(w, "plan failed", http.StatusBadGateway)
@@ -589,7 +503,14 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	cachePath := h.cachePath(itemID, "copy-"+copyPipelineVersion, strconv.Itoa(seg))
-	short, err := h.ensurePassthroughSegment(r.Context(), itemID, src.file, plan, seg, cachePath)
+	short, err := h.ensurePassthroughSegment(r.Context(), itemID, plan, seg, cachePath, func(ctx context.Context) (madeCopy, error) {
+		if ix != nil {
+			made, err := ix.made(seg)
+			countRemux("copy-segment", err)
+			return made, err
+		}
+		return h.cutSegment(ctx, src, plan, seg)
+	})
 	if err != nil {
 		log.Printf("passthrough seg %s/%d: %v", itemID, seg, err)
 		http.Error(w, "segment failed", http.StatusBadGateway)
@@ -604,17 +525,15 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	h.serveCached(w, r, cachePath, "video/iso.segment")
-	if h.Live.shadowing() {
-		h.shadowCopy(src, seg)
-	}
 }
 
-// ensurePassthroughSegment makes plan segment seg be at cachePath. One that
-// is not the plan's last and comes out shorter than planned is returned
-// instead, and not kept: it is the source's (bad data, a cut file) or what a
-// failed read left of it that ffmpeg said nothing of.
-func (h *HLSHandler) ensurePassthroughSegment(ctx context.Context, itemID, src string, plan *passPlan, seg int,
-	cachePath string) (short []byte, err error) {
+// ensurePassthroughSegment makes plan segment seg, made by build, be at
+// cachePath. One that is not the plan's last, of which the source gave less,
+// and that ends sooner than planned is returned instead, and not kept: it is
+// the source's (bad data, a cut file) or what a failed read left of it that
+// nothing said of.
+func (h *HLSHandler) ensurePassthroughSegment(ctx context.Context, itemID string, plan *passPlan, seg int, cachePath string,
+	build func(context.Context) (madeCopy, error)) (short []byte, err error) {
 	if statOK(cachePath) {
 		return nil, nil
 	}
@@ -624,72 +543,16 @@ func (h *HLSHandler) ensurePassthroughSegment(ctx context.Context, itemID, src s
 	if statOK(cachePath) {
 		return nil, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
-		return nil, err
-	}
-	tmpDir, err := os.MkdirTemp(filepath.Dir(cachePath), fmt.Sprintf("passseg%d-", seg))
+	t0 := time.Now()
+	made, err := build(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmpDir)
 	s := plan.Segments[seg]
-	// -copyts preserves source PTS in the muxer output, so the
-	// segment's tfdt carries the absolute source-time start instead
-	// of resetting to 0. hls.js uses tfdt to anchor samples on the
-	// timeline, so any imprecision in EXTINF (which inevitably drifts
-	// with -c copy because the muxer can't trim mid-frame) doesn't
-	// translate into visible boundary glitches.
-	//
-	// %.6f precision on -ss / -t: my keyframe timestamps come from
-	// the source's stts box (rational ticks / timescale), so 3-decimal
-	// rounding could land us ~1/2 ms off a keyframe edge and the
-	// fast-seek would skip an entire GOP — the user's "cuts frames"
-	// symptom.
-	// True stream-copy on both tracks. Master only dispatches here
-	// when the client's caps allow the source audio as-is (codec OK
-	// AND ≤2ch OR aacmc opt-in). Sources that don't fit are remux and
-	// go through the window transcoder, which re-encodes the video as
-	// well as the audio (see the note in Master).
-	args := []string{
-		"-y", "-hide_banner", "-loglevel", "warning",
-		"-copyts",
-		"-ss", fmt.Sprintf("%.6f", s.StartSec),
-		"-i", src,
-		"-t", fmt.Sprintf("%.6f", s.DurSec),
-		"-map", "0:v:0", "-map", "0:a:0",
-		"-c", "copy",
-		"-f", "hls",
-		"-hls_segment_type", "fmp4",
-		"-hls_time", fmt.Sprintf("%.6f", s.DurSec+10.0),
-		"-hls_playlist_type", "vod",
-		"-hls_list_size", "0",
-		"-hls_flags", "independent_segments+temp_file",
-		"-hls_fmp4_init_filename", "init.mp4",
-		"-hls_segment_filename", filepath.Join(tmpDir, "seg_%d.m4s"),
-		filepath.Join(tmpDir, "playlist.m3u8"),
-	}
-	t0 := time.Now()
-	if _, err := h.runFFmpeg(ctx, args, fmt.Sprintf("passthrough seg %d %s", seg, filepath.Base(src))); err != nil {
-		return nil, err
-	}
-	produced := filepath.Join(tmpDir, "seg_0.m4s")
-	if !statOK(produced) {
-		return nil, fmt.Errorf("ffmpeg produced no segment for seg %d", seg)
-	}
 	metrics.ObserveSegment("copy", time.Since(t0), s.DurSec)
-	if seg < len(plan.Segments)-1 {
-		init, err := os.ReadFile(filepath.Join(tmpDir, "init.mp4"))
-		if err != nil {
-			return nil, err
-		}
-		body, err := os.ReadFile(produced)
-		if err != nil {
-			return nil, err
-		}
-		if got := segmentSeconds(init, body); got < s.DurSec-lengthTolerance {
-			log.Printf("passthrough seg %d %s: %.2f s of %.2f s, served and not kept", seg, filepath.Base(src), got, s.DurSec)
-			return body, nil
-		}
+	if seg < len(plan.Segments)-1 && made.cut && made.end < s.StartSec+s.DurSec-lengthTolerance {
+		log.Printf("passthrough seg %d %s: %.2f s of %.2f s, served and not kept", seg, itemID, made.end-s.StartSec, s.DurSec)
+		return made.body, nil
 	}
-	return nil, os.Rename(produced, cachePath)
+	return nil, writeFileAtomic(cachePath, made.body)
 }

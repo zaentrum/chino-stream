@@ -23,7 +23,7 @@ func TestCopyPlanKeyframesFromTheFFprobeOnPath(t *testing.T) {
 		"-i", "testsrc2=size=320x180:rate=24:duration=10",
 		"-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", src)
 
-	if _, err := keyframesViaMp4ff(src); err == nil {
+	if _, err := keyframesViaMp4ff(src, 0); err == nil {
 		t.Fatal("mp4ff read an MKV: the test would not reach the ffprobe fallback")
 	}
 	kf, err := probeKeyframes(context.Background(), ffprobe, src, 0)
@@ -40,7 +40,7 @@ func TestCopyPlanKeyframesFromTheFFprobeOnPath(t *testing.T) {
 		}
 	}
 
-	plan, err := buildPassPlan(context.Background(), ffprobe, src, 0)
+	plan, err := buildPassPlan(context.Background(), ffprobe, src, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

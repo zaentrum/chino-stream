@@ -36,7 +36,8 @@ internal/play/                  # playback core
   liveshadow.go                 #   LIVE_WORKER_MODE shadow's checks
   copyplan.go                   #   what of an original plays as it is, for a client
   copyindex.go / copyserve.go   #   the stream copy's indexes; its master, playlists and segments
-  remuxcopy.go / remuxaudio.go  #   the muxed stream copy and a package's audio, remuxed in Go
+  passthrough.go / copycut.go   #   the muxed stream copy's plan and routes; of an MPEG-TS, ffmpeg's copy cut by the plan
+  remuxcopy.go / remuxaudio.go  #   the muxed stream copy of an MP4 and a package's audio, remuxed in Go
   webvtt.go                     #   a package's subtitle, shifted in Go
   ffprobe.go                    #   source probing
   zappool.go                    #   zap-feed warm-pool
@@ -317,7 +318,14 @@ an encode, and the video is never encoded for the audio's sake:
   stays the muxed stream copy (`copy/`) it always was; so does an MPEG-TS
   one, its keyframes probed in the background once (read at 32 MiB/s,
   ffprobe at the lowest CPU priority; its first session takes the ladder
-  meanwhile) and kept in `copy-index/`.
+  meanwhile) and kept in `copy-index/`. The copy's timeline is the
+  ladder's, from the source's start. A segment runs from one keyframe to the
+  next one the plan names (at least 6 s on) and holds the sound presented
+  meanwhile. An MP4's is remuxed in Go, without ffmpeg; an MPEG-TS's is
+  copied by ffmpeg from a few seconds before it, the AAC written as MP4 has
+  it, and cut out of that copy in Go. The master names the copy alone:
+  another quality is another master, on the same timeline with segment
+  borders of its own.
 
 The stream copy (`internal/streamcopy`, `internal/mkv`):
 
@@ -530,7 +538,8 @@ it on, one instance at a time:
   worker is asked for the same one at prefetch priority (only on a slot it
   has to spare), and what comes back is checked and dropped: the grid's
   boundary, a rung's codec configuration the same in every segment, ffmpeg's
-  frames. The Go remuxes below are checked against ffmpeg's segments alike.
+  frames. The Go remux of a package's audio is checked against ffmpeg's
+  segments alike.
 - `on` — new on-the-fly sessions go to the live pipeline.
 
 The live pipeline of a session:
@@ -549,11 +558,10 @@ The live pipeline of a session:
 - **A package's audio**: the stereo rendition's own AAC frames presented in
   each segment, remuxed in Go (mp4ff) with their own timestamps; the init is
   the rendition's.
-- **The muxed stream copy** of an MP4: remuxed in Go — the init from the
-  original's `moov`, each segment its samples read by byte range — on the
-  plan the ffmpeg path makes; a fragmented original's keyframes come from
-  its `trun` flags. An original mp4ff cannot read (MPEG-TS, FLV) takes the
-  transcode ladder.
+- **The muxed stream copy** of an MP4: remuxed in Go, as in every mode — the
+  init from the original's `moov`, each segment its samples read by byte
+  range; a fragmented original's keyframes come from its `trun` flags. An
+  original mp4ff cannot read (MPEG-TS, FLV) takes the transcode ladder.
 - **The stream copy** ([above](#what-an-original-plays-as)) is chino-stream's
   own in Go in every mode; with `on` an audio track it converts is the
   worker's, a job per segment of the grid in its `cpu` lane, the session
@@ -567,7 +575,7 @@ A session keeps its pipeline: the on-the-fly master of a session sent to the
 live pipeline writes `lw=1` into its URIs, as it writes `v=`, so a flip of
 the flag changes new sessions only and a session in flight ends on the
 pipeline it began on. The live pipeline's files are cached in folders of
-their own (`high-lw1`, `audio-0-lw1`, `copy-lw1`, `sub-lw1`). With the worker
+their own (`high-lw1`, `audio-0-lw1`, `sub-lw1`). With the worker
 not ready (`/readyz`), a new session goes to ffmpeg. Without
 `LIVE_WORKER_URL` there is no live pipeline, and `lw` means nothing.
 
@@ -577,14 +585,14 @@ took to make, and those per second of media in it; `path` package, copy,
 audio or encode), `katalog_stream_copy_fallbacks_total` (`reason` index,
 plan, segment, panic), `katalog_stream_copy_indexes_total` (`result`),
 `katalog_stream_copy_index_duration_seconds` (`how`: cues, moov, scan) and
-`katalog_stream_copy_scan_queue`. Of the live worker:
+`katalog_stream_copy_scan_queue`; `katalog_stream_remux_total` (`kind`,
+`result`) counts what is remuxed in Go. Of the live worker:
 `katalog_stream_live_worker_requests_total` and
 `katalog_stream_live_worker_request_duration_seconds` (`kind`, `track`,
 `priority`, `result`), `katalog_stream_live_worker_retries_total` (`kind`,
 `reason`), `katalog_stream_live_worker_fallbacks_total` (`reason`: `unready`,
-`refused`), `katalog_stream_live_worker_inflight`,
-`katalog_stream_live_worker_shadow_checks_total` (`track`, `result`) and
-`katalog_stream_remux_total` (`kind`, `result`).
+`refused`), `katalog_stream_live_worker_inflight` and
+`katalog_stream_live_worker_shadow_checks_total` (`track`, `result`).
 
 ## Packaged playback: what a client is served
 

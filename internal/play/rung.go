@@ -205,6 +205,22 @@ func resolutionAttr(w, h int) string {
 	return ",RESOLUTION=" + strconv.Itoa(w) + "x" + strconv.Itoa(h)
 }
 
+// withVideoCodec is a variant's line with codec for its video's CODECS entry,
+// the first of the list.
+func withVideoCodec(line, codec string) string {
+	const key = `CODECS="`
+	i := strings.Index(line, key)
+	if i < 0 {
+		return line
+	}
+	i += len(key)
+	n := strings.IndexAny(line[i:], `,"`)
+	if n < 0 {
+		return line
+	}
+	return line[:i] + codec + line[i+n:]
+}
+
 // fallbackStreamInf is the #EXT-X-STREAM-INF line of the on-the-fly master's
 // single variant: the stream copy (useCopy) at the source's size and
 // bitrate, named "Original", or rung ql of the transcode ladder at the size

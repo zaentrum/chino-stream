@@ -1,6 +1,7 @@
 package play
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/Eyevinn/mp4ff/mp4"
 )
 
 // What ffmpeg says, at exit code 0, of a read the storage failed.
@@ -212,24 +215,56 @@ printf 'WEBVTT\n\n00:01.000 --> 00:02.000\none\n\n'
 	}
 }
 
-// copySetup is a handler with a plan of three 6 s segments of an MP4, whose
-// fake ffmpeg writes a segment of as many seconds as <state>/seconds says.
-func copySetup(t *testing.T) (h *HLSHandler, state string) {
+// copiedMP4 is an MP4 as ffmpeg copies a range of a source into: init's video
+// track with one keyframe after another from the source's start (cutClock),
+// lasting secs, each one's data the tag.
+func copiedMP4(t *testing.T, init []byte, tag string, secs ...float64) []byte {
 	t.Helper()
-	state = t.TempDir()
-	initSrc := filepath.Join(mediaDir(t), "hls", "v0", "init.mp4")
-	init, err := os.ReadFile(initSrc)
+	mf, err := mp4.DecodeFile(bytes.NewReader(init))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, seconds := range map[string]float64{"cut": 3, "full": 6} {
-		if err := os.WriteFile(filepath.Join(state, name), fmp4Segment(t, init, seconds, name), 0o644); err != nil {
+	trak, _ := copyTraks(mf.Moov)
+	_, media := editOffsets(trak, 0)
+	frag, err := mp4.CreateFragment(1, trak.Tkhd.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timescale := float64(trak.Mdia.Mdhd.Timescale)
+	at := uint64(media) + uint64(cutClock*timescale)
+	for _, s := range secs {
+		dur := uint32(math.Round(s * timescale))
+		frag.AddFullSample(mp4.FullSample{Data: []byte(tag), DecodeTime: at,
+			Sample: mp4.Sample{Flags: mp4.SyncSampleFlags, Dur: dur, Size: uint32(len(tag))}})
+		at += uint64(dur)
+	}
+	seg := mp4.NewMediaSegment()
+	seg.AddFragment(frag)
+	buf := bytes.NewBuffer(append([]byte(nil), init...))
+	if err := seg.Encode(buf); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// copySetup is a handler with a plan of three 6 s segments of an MP4 mp4ff
+// cannot read, whose fake ffmpeg copies <state>/full, the three of them, or,
+// while <state>/short or <state>/failing is there, <state>/cut: 6 s and 3 s.
+func copySetup(t *testing.T) (h *HLSHandler, state string) {
+	t.Helper()
+	state = t.TempDir()
+	init, err := os.ReadFile(filepath.Join(mediaDir(t), "hls", "v0", "init.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, secs := range map[string][]float64{"cut": {6, 3}, "full": {6, 6, 6}} {
+		if err := os.WriteFile(filepath.Join(state, name), copiedMP4(t, init, name, secs...), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	ffmpeg := sayingFFmpeg(t, state, `
-cp '`+initSrc+`' "$out/init.mp4"
-if [ -e "$state/short" ] || [ -n "$failing" ]; then cp "$state/cut" "$out/seg_0.m4s"; else cp "$state/full" "$out/seg_0.m4s"; fi`)
+if [ -e "$state/once" ]; then rm "$state/once"; cp "$state/cut" "$last"
+elif [ -e "$state/short" ] || [ -n "$failing" ]; then cp "$state/cut" "$last"; else cp "$state/full" "$last"; fi`)
 	root, src := mediaFile(t, "film.mp4")
 	h = copyHandler(t, root, src, ffmpeg,
 		probeFFprobe(t, probeJSON("mov,mp4,m4a,3gp,3g2,mj2", "h264", 320, 180, "aac", 2, 800_000)))
@@ -279,12 +314,35 @@ func TestAShortCopiedSegmentIsServedAndNotKept(t *testing.T) {
 	if statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, "1")) {
 		t.Error("a short segment is in the cache")
 	}
+	init, err := os.ReadFile(filepath.Join(mediaDir(t), "hls", "v0", "init.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "cut"), copiedMP4(t, init, "cut", 6, 6, 3), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if w := get(h, "/api/play/i1/copy/2.m4s"); w.Code != 200 ||
 		w.Header().Get("Cache-Control") != "public, max-age=3600, immutable" {
 		t.Errorf("the plan's last segment, short: %d, Cache-Control %q", w.Code, w.Header().Get("Cache-Control"))
 	}
 	if !statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, "2")) {
 		t.Error("the plan's last segment is not in the cache")
+	}
+}
+
+// A copy of a range that does not hold the segment's keyframe (a seek that
+// landed past it) is made again from further back.
+func TestARangeWithoutTheKeyframeIsCopiedAgain(t *testing.T) {
+	captureLog(t)
+	h, state := copySetup(t)
+	if w := get(h, "/api/play/i1/copy/init.mp4"); w.Code != 200 {
+		t.Fatalf("init: %d", w.Code)
+	}
+	if err := os.WriteFile(filepath.Join(state, "once"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if w := get(h, "/api/play/i1/copy/2.m4s"); w.Code != 200 || !strings.HasSuffix(w.Body.String(), "full") {
+		t.Errorf("%d, want the segment of the second copy", w.Code)
 	}
 }
 
@@ -482,7 +540,7 @@ func TestKeyframesOfAnMP4WithItsIndexLast(t *testing.T) {
 	// The index unreadable: mp4ff's failed read is the plan's error, ffprobe
 	// is not asked to list what it can.
 	failStorage(t, src, 0.5)
-	if _, err := buildPassPlan(context.Background(), ffprobe, src, 0); !storageError(err) ||
+	if _, err := buildPassPlan(context.Background(), ffprobe, src, 0, 0); !storageError(err) ||
 		!strings.HasPrefix(err.Error(), "keyframes: ") {
 		t.Errorf("plan: %v, want the keyframes' storage failure", err)
 	}
@@ -821,17 +879,17 @@ func TestHowShortACopiedSegmentMayBe(t *testing.T) {
 		t.Fatal(err)
 	}
 	for seg, c := range map[string]struct {
-		seconds float64
-		kept    bool
-	}{"0": {5.9, true}, "1": {5.7, false}} {
-		if err := os.WriteFile(filepath.Join(state, "cut"), fmp4Segment(t, init, c.seconds, "cut"), 0o644); err != nil {
+		secs []float64
+		kept bool
+	}{"0": {[]float64{5.9}, true}, "1": {[]float64{6, 5.7}, false}} {
+		if err := os.WriteFile(filepath.Join(state, "cut"), copiedMP4(t, init, "cut", c.secs...), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if w := get(h, "/api/play/i1/copy/"+seg+".m4s"); w.Code != 200 {
 			t.Fatalf("segment %s: %d", seg, w.Code)
 		}
 		if got := statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, seg)); got != c.kept {
-			t.Errorf("%v s of 6: kept %v, want %v", c.seconds, got, c.kept)
+			t.Errorf("%v s of 6: kept %v, want %v", c.secs[len(c.secs)-1], got, c.kept)
 		}
 	}
 }

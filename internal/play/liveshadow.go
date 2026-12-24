@@ -26,7 +26,8 @@ import (
 // grid's boundary, as many frames as ffmpeg's segment has. The worker meets
 // real titles and load, and no viewer depends on it. A segment is checked
 // once (shadowTTL); at most shadowSlots checks run at a time, the rest are
-// skipped.
+// skipped. The stream copy of an MP4 has nothing to check against: the Go
+// remux is what every mode serves.
 
 const (
 	shadowSlots = 2
@@ -199,29 +200,6 @@ func compareShadow(key string, init, frag []byte, ffInit, ffSeg string, alike sh
 		}
 	}
 	return "ok"
-}
-
-// shadowCopy checks the Go remux of segment seg of the stream copy against the
-// one ffmpeg made: as many video samples, within three (ffmpeg's -t cut keeps
-// the frames decoded before the next keyframe and presented after it).
-func (h *HLSHandler) shadowCopy(src *source, seg int) {
-	if !isoBMFF(src.probe.Container) {
-		return
-	}
-	ns := "copy-" + copyPipelineVersion
-	ffInit, ffSeg := h.cachePath(src.key, ns, "init"), h.cachePath(src.key, ns, strconv.Itoa(seg))
-	key := src.key + "|copy|" + strconv.Itoa(seg)
-	h.Live.shadowOnce("copy", key, func(ctx context.Context) string {
-		ix, err := loadCopyIndex(src.file, src.probe.DurationMs)
-		if err != nil {
-			return "error"
-		}
-		b, err := ix.segment(seg)
-		if err != nil {
-			return "error"
-		}
-		return compareShadow(key, ix.init, b, ffInit, ffSeg, sameFrames("vide", 3))
-	})
 }
 
 // shadowPackageAudio checks the Go remux of segment seg of the package's

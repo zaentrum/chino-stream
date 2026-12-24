@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -12,30 +13,33 @@ import (
 	"time"
 
 	"github.com/Eyevinn/mp4ff/mp4"
+
+	"github.com/zaentrum/chino-stream/internal/streamcopy"
 )
 
-// The stream copy of the live pipeline: an original whose video, audio and
-// container the client takes, remuxed in Go with mp4ff, so ffmpeg never runs
-// as a muxer for it (phase-1.md, D).
+// The muxed stream copy in Go: an original whose video, audio and container
+// the client takes, remuxed with mp4ff, so ffmpeg never runs as a muxer for
+// it (phase-1.md, D).
 //
-//   - The plan is the one the ffmpeg path makes (buildPassPlan): the video
-//     keyframes, grouped into segments of at least passTargetSec, the duration
-//     the header probe's. A progressive original's keyframes come from its
-//     stss and stts, as keyframesViaMp4ff reads them, so its playlist is the
-//     same; a fragmented original's from its trun flags.
+//   - Its timeline is the presentation from the source's start: what the
+//     transcode ladder counts from.
+//   - The plan groups the video keyframes, at the times they are presented,
+//     into segments of at least passTargetSec, the first from 0, the duration
+//     the header probe's.
 //   - init.mp4 is built from the original's moov: the video track's and the
-//     first audio track's sample entries as they are, an mvex, and the
-//     original's edit lists in its own movie timescale.
+//     first audio track's sample entries as they are, an mvex, and for each
+//     track one edit that takes its reordering delay or priming off. An empty
+//     edit (a track that starts late) is in the decode times instead: players
+//     of fragmented MP4 do not all apply one.
 //   - Segment n holds the video samples of plan segment n, keyframe to
 //     keyframe, and the audio samples presented from that keyframe to the next
 //     one's (each frame where its middle falls), read from the original by
-//     byte range and written with their own timestamps — the decode times of
-//     the original's tables, as -copyts kept them — in one fragment; the
-//     init's edit lists take a player to the presentation.
+//     byte range, in one fragment.
 //
-// An original mp4ff cannot read (MPEG-TS, FLV) is not stream-copied on the
-// live pipeline: it takes the transcode ladder (remux), as Matroska always
-// has, so neither ffmpeg nor a keyframe probe is needed for it.
+// An MP4 is made so whatever the mode (passthrough.go). An original mp4ff
+// cannot read (MPEG-TS, FLV) is copied by ffmpeg and cut into the plan's
+// segments here (copycut.go); on the live pipeline it takes the transcode
+// ladder (remux), as Matroska always has.
 
 // isoBMFF says whether ffprobe's format name is an ISO base media file
 // (MP4, MOV, M4V, 3GP): what mp4ff reads.
@@ -65,16 +69,35 @@ type copySample struct {
 type copyTrack struct {
 	id        uint32 // its ID in the init and the fragments: video 1, audio 2
 	timescale uint32
-	// shift takes a composition time to the presentation, as the original's
-	// edit list does (presentation = dts + cto + shift), in the track's ticks.
-	shift   int64
-	samples []copySample
+	// A sample is written to decode at its dts + base, and is presented at
+	// that plus its cto less media, the media time of the init's edit; all in
+	// the track's ticks, the presentation from the source's start. Neither is
+	// below 0.
+	base, media int64
+	samples     []copySample
 }
 
 // presentation is sample i's presentation time in seconds.
 func (t *copyTrack) presentation(i int) float64 {
 	s := t.samples[i]
-	return float64(s.dts+int64(s.cto)+t.shift) / float64(t.timescale)
+	return float64(s.dts+int64(s.cto)+t.base-t.media) / float64(t.timescale)
+}
+
+// keyframes are the times the track's sync samples are presented at, and which
+// samples they are.
+func (t *copyTrack) keyframes() (times []float64, samples []int) {
+	for i, s := range t.samples {
+		if s.sync {
+			times = append(times, t.presentation(i))
+			samples = append(samples, i)
+		}
+	}
+	return times, samples
+}
+
+// ticks is a time in seconds on the track's timescale.
+func (t *copyTrack) ticks(seconds float64) int64 {
+	return int64(math.Round(seconds * float64(t.timescale)))
 }
 
 // copyIndex is an original indexed for the remux: its video track and first
@@ -89,7 +112,10 @@ type copyIndex struct {
 	// segStart is the video sample each plan segment starts with.
 	segStart []int
 	init     []byte
-	err      error // why the original cannot be indexed (cached as well)
+	// codec is the CODECS entry of the video's sample entry, "" when it
+	// names none.
+	codec string
+	err   error // why the original cannot be indexed (cached as well)
 }
 
 // copyIndexCacheSize is how many originals stay indexed: their sample tables
@@ -106,9 +132,10 @@ var copyIndexes = struct {
 }{m: map[string]*copyIndex{}, used: map[string]time.Time{}}
 
 // loadCopyIndex is the index of the original at path, whose header probe says
-// it lasts durationMs: cached, else built (and an original that cannot be
-// indexed is remembered so, until it changes).
-func loadCopyIndex(path string, durationMs int64) (*copyIndex, error) {
+// it lasts durationMs from its start at originNs: cached, else built (and an
+// original that cannot be indexed is remembered so, until it changes; one the
+// storage failed a read of is tried again).
+func loadCopyIndex(path string, durationMs, originNs int64) (*copyIndex, error) {
 	st, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -122,7 +149,10 @@ func loadCopyIndex(path string, durationMs int64) (*copyIndex, error) {
 	if ix := cachedCopyIndex(path, st); ix != nil {
 		return ix, ix.err
 	}
-	ix, err := buildCopyIndex(path, durationMs)
+	ix, err := buildCopyIndex(path, durationMs, originNs)
+	if err != nil && transientCopyError(err) {
+		return nil, fmt.Errorf("stream copy of %s: %w", path, err)
+	}
 	if err != nil {
 		// Remembered as the file is: a changed one is indexed again.
 		ix = &copyIndex{path: path, mtime: st.ModTime(), size: st.Size(), err: fmt.Errorf("stream copy of %s: %w", path, err)}
@@ -155,71 +185,30 @@ func cachedCopyIndex(path string, st os.FileInfo) *copyIndex {
 	return ix
 }
 
-// copyRemuxable says whether the original of src is stream-copied in Go on
-// the live pipeline: an ISO media file mp4ff indexes, with a plan.
-func copyRemuxable(src *source) bool {
+// sourceCopyIndex is the Go remux's index of the original of src, nil when
+// there is none: not an ISO media file, or one mp4ff cannot index.
+func sourceCopyIndex(src *source) *copyIndex {
 	if src.fromPackage() || src.probe == nil || !isoBMFF(src.probe.Container) {
-		return false
+		return nil
 	}
-	ix, err := loadCopyIndex(src.file, src.probe.DurationMs)
-	return err == nil && len(ix.plan.Segments) > 0
+	ix, err := loadCopyIndex(src.file, src.probe.DurationMs, src.probe.StartTimeNs)
+	if err != nil || len(ix.plan.Segments) == 0 {
+		return nil
+	}
+	return ix
 }
 
+// copyRemuxable says whether the original of src is stream-copied in Go: an
+// ISO media file mp4ff indexes, with a plan.
+func copyRemuxable(src *source) bool { return sourceCopyIndex(src) != nil }
+
 // buildCopyIndex indexes the original at path.
-func buildCopyIndex(path string, durationMs int64) (*copyIndex, error) {
-	f, err := os.Open(path)
+func buildCopyIndex(path string, durationMs, originNs int64) (*copyIndex, error) {
+	ix, moov, err := readCopyTracks(path, originNs)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	mf, err := mp4.DecodeFile(f, mp4.WithDecodeMode(mp4.DecModeLazyMdat))
-	if err != nil {
-		return nil, fmt.Errorf("mp4 decode: %w", err)
-	}
-	if mf.Moov == nil || mf.Moov.Mvhd == nil {
-		return nil, errors.New("no moov")
-	}
-	var vt, at *mp4.TrakBox
-	for _, t := range mf.Moov.Traks {
-		if t.Mdia == nil || t.Mdia.Hdlr == nil || t.Mdia.Mdhd == nil || t.Mdia.Minf == nil || t.Mdia.Minf.Stbl == nil || t.Tkhd == nil {
-			continue
-		}
-		switch t.Mdia.Hdlr.HandlerType {
-		case "vide":
-			if vt == nil {
-				vt = t
-			}
-		case "soun":
-			if at == nil {
-				at = t
-			}
-		}
-	}
-	if vt == nil {
-		return nil, errors.New("no video track")
-	}
-	ix := &copyIndex{path: path, mtime: st.ModTime(), size: st.Size()}
-	if ix.video, err = copyTrackOf(mf, vt, 1); err != nil {
-		return nil, fmt.Errorf("video: %w", err)
-	}
-	if at != nil {
-		if ix.audio, err = copyTrackOf(mf, at, 2); err != nil {
-			return nil, fmt.Errorf("audio: %w", err)
-		}
-	}
-	var kfIdx []int
-	var kf []float64
-	ts := float64(ix.video.timescale)
-	for i, s := range ix.video.samples {
-		if s.sync {
-			kfIdx = append(kfIdx, i)
-			kf = append(kf, float64(s.dts)/ts)
-		}
-	}
+	kf, kfIdx := ix.video.keyframes()
 	if len(kf) == 0 {
 		return nil, errors.New("the video track has no sync sample")
 	}
@@ -231,15 +220,89 @@ func buildCopyIndex(path string, durationMs int64) (*copyIndex, error) {
 	for _, s := range starts {
 		ix.segStart = append(ix.segStart, kfIdx[s])
 	}
-	if ix.init, err = copyInit(mf.Moov, vt, at); err != nil {
+	// The first segment holds what comes before its keyframe too.
+	ix.segStart[0] = 0
+	vt, at := copyTraks(moov)
+	if ix.init, err = copyInit(moov, vt, at, ix.video, ix.audio); err != nil {
 		return nil, fmt.Errorf("init: %w", err)
 	}
+	ix.codec = entryCodec(vt)
 	return ix, nil
 }
 
+// readCopyTracks reads the samples of the video and the first audio track of
+// the ISO media file at path, on the timeline from a source's start at
+// originNs: an index without a plan and an init, and the file's movie header.
+func readCopyTracks(path string, originNs int64) (*copyIndex, *mp4.MoovBox, error) {
+	f, err := openSource(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	mf, err := mp4.DecodeFile(f, mp4.WithDecodeMode(mp4.DecModeLazyMdat))
+	if err != nil {
+		return nil, nil, fmt.Errorf("mp4 decode: %w", err)
+	}
+	if mf.Moov == nil || mf.Moov.Mvhd == nil {
+		return nil, nil, errors.New("no moov")
+	}
+	vt, at := copyTraks(mf.Moov)
+	if vt == nil {
+		return nil, nil, errors.New("no video track")
+	}
+	ix := &copyIndex{path: path, mtime: st.ModTime(), size: st.Size()}
+	if ix.video, err = copyTrackOf(mf, vt, 1, originNs); err != nil {
+		return nil, nil, fmt.Errorf("video: %w", err)
+	}
+	if at != nil {
+		if ix.audio, err = copyTrackOf(mf, at, 2, originNs); err != nil {
+			return nil, nil, fmt.Errorf("audio: %w", err)
+		}
+	}
+	return ix, mf.Moov, nil
+}
+
+// copyTraks are the first video and the first audio track of moov.
+func copyTraks(moov *mp4.MoovBox) (video, audio *mp4.TrakBox) {
+	for _, t := range moov.Traks {
+		if t.Mdia == nil || t.Mdia.Hdlr == nil || t.Mdia.Mdhd == nil || t.Mdia.Minf == nil || t.Mdia.Minf.Stbl == nil || t.Tkhd == nil {
+			continue
+		}
+		switch t.Mdia.Hdlr.HandlerType {
+		case "vide":
+			if video == nil {
+				video = t
+			}
+		case "soun":
+			if audio == nil {
+				audio = t
+			}
+		}
+	}
+	return video, audio
+}
+
+// entryCodec is the CODECS entry of the video track's sample entry.
+func entryCodec(t *mp4.TrakBox) string {
+	stsd := t.Mdia.Minf.Stbl.Stsd
+	if stsd == nil || len(stsd.Children) == 0 {
+		return ""
+	}
+	vse, ok := stsd.Children[0].(*mp4.VisualSampleEntryBox)
+	if !ok {
+		return ""
+	}
+	return streamcopy.VideoCodecs(vse)
+}
+
 // copyTrackOf reads the samples of trak — its sample tables and, in a
-// fragmented original, its fragments — as the remux's track id.
-func copyTrackOf(mf *mp4.File, trak *mp4.TrakBox, id uint32) (*copyTrack, error) {
+// fragmented original, its fragments — as the remux's track id, on the
+// timeline from the source's start at originNs.
+func copyTrackOf(mf *mp4.File, trak *mp4.TrakBox, id uint32, originNs int64) (*copyTrack, error) {
 	if err := trak.CheckDataIsSelfContained(); err != nil {
 		return nil, err
 	}
@@ -247,7 +310,11 @@ func copyTrackOf(mf *mp4.File, trak *mp4.TrakBox, id uint32) (*copyTrack, error)
 	if t.timescale == 0 {
 		return nil, errors.New("zero timescale")
 	}
-	t.shift = editShift(trak, mf.Moov.Mvhd.Timescale)
+	empty, media := editOffsets(trak, mf.Moov.Mvhd.Timescale)
+	t.base, t.media = empty-t.ticks(float64(originNs)/1e9), media
+	if t.base < 0 {
+		t.base, t.media = 0, t.media-t.base
+	}
 	samples, err := tableSamples(trak.Mdia.Minf.Stbl)
 	if err != nil {
 		return nil, err
@@ -274,23 +341,30 @@ func copyTrackOf(mf *mp4.File, trak *mp4.TrakBox, id uint32) (*copyTrack, error)
 // the first edit's media time is where it starts), with movieTimescale the
 // mvhd's.
 func editShift(trak *mp4.TrakBox, movieTimescale uint32) int64 {
+	empty, media := editOffsets(trak, movieTimescale)
+	return empty - media
+}
+
+// editOffsets are what trak's edit list does, in the track's ticks: how long
+// its empty edits delay the presentation, and the media time of its first
+// media edit, where the presentation starts.
+func editOffsets(trak *mp4.TrakBox, movieTimescale uint32) (empty, media int64) {
 	if trak.Edts == nil {
-		return 0
+		return 0, 0
 	}
-	var shift int64
 	ts := int64(trak.Mdia.Mdhd.Timescale)
 	for _, elst := range trak.Edts.Elst {
 		for _, e := range elst.Entries {
 			if e.MediaTime < 0 {
 				if movieTimescale > 0 {
-					shift += int64(e.SegmentDuration) * ts / int64(movieTimescale)
+					empty += (int64(e.SegmentDuration)*ts + int64(movieTimescale)/2) / int64(movieTimescale)
 				}
 				continue
 			}
-			return shift - e.MediaTime
+			return empty, e.MediaTime
 		}
 	}
-	return shift
+	return empty, 0
 }
 
 // tableSamples are the samples of a progressive track's sample tables (none
@@ -424,9 +498,10 @@ func fragmentSamples(mf *mp4.File, trackID uint32, trex *mp4.TrexBox, next int64
 }
 
 // copyInit is the init of the remux: the original's movie header, its video
-// track (1) and first audio track (2) with their headers, edit lists and
-// sample entries as they are, empty sample tables, and an mvex.
-func copyInit(moov *mp4.MoovBox, video, audio *mp4.TrakBox) ([]byte, error) {
+// track (1) and first audio track (2) with their headers and sample entries as
+// they are, each with the edit of its track (v, a), empty sample tables, and
+// an mvex.
+func copyInit(moov *mp4.MoovBox, video, audio *mp4.TrakBox, v, a *copyTrack) ([]byte, error) {
 	init := mp4.NewMP4Init()
 	init.AddChild(mp4.NewFtyp("iso6", 0, []string{"iso6", "isom", "mp41"}))
 	m := mp4.NewMoovBox()
@@ -436,12 +511,13 @@ func copyInit(moov *mp4.MoovBox, video, audio *mp4.TrakBox) ([]byte, error) {
 	mvhd.NextTrackID = 3
 	m.AddChild(&mvhd)
 	mvex := mp4.NewMvexBox()
+	tracks := []*copyTrack{v, a}
 	for i, t := range []*mp4.TrakBox{video, audio} {
 		if t == nil {
 			continue
 		}
 		id := uint32(i + 1)
-		m.AddChild(copyTrak(t, id))
+		m.AddChild(copyTrak(t, id, tracks[i].media))
 		mvex.AddChild(mp4.CreateTrex(id))
 	}
 	m.AddChild(mvex)
@@ -452,15 +528,17 @@ func copyInit(moov *mp4.MoovBox, video, audio *mp4.TrakBox) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// copyTrak is trak for a fragmented file, as track id: its header, edit list,
-// media header, handler and sample entries, and empty sample tables.
-func copyTrak(t *mp4.TrakBox, id uint32) *mp4.TrakBox {
+// copyTrak is trak for a fragmented file, as track id: its header, media
+// header, handler and sample entries, empty sample tables, and one edit that
+// starts the presentation at media (none for 0).
+func copyTrak(t *mp4.TrakBox, id uint32, media int64) *mp4.TrakBox {
 	trak := &mp4.TrakBox{}
 	tkhd := *t.Tkhd
 	tkhd.TrackID, tkhd.Duration = id, 0
 	trak.AddChild(&tkhd)
-	if t.Edts != nil {
-		trak.AddChild(t.Edts)
+	if media > 0 {
+		elst := &mp4.ElstBox{Entries: []mp4.ElstEntry{{MediaTime: media, MediaRateInteger: 1}}}
+		trak.AddChild(&mp4.EdtsBox{Elst: []*mp4.ElstBox{elst}, Children: []mp4.Box{elst}})
 	}
 	mdia := &mp4.MdiaBox{}
 	mdhd := *t.Mdia.Mdhd
@@ -492,52 +570,85 @@ func copyTrak(t *mp4.TrakBox, id uint32) *mp4.TrakBox {
 	return trak
 }
 
-// audioFrom is the first audio sample of plan segment n: the first one whose
-// middle is presented at or after the presentation of the segment's first
-// video sample (none before segment 0, all after the last).
+// audioFrom is the first audio sample of plan segment n (none before segment
+// 0, all after the last).
 func (ix *copyIndex) audioFrom(n int) int {
-	a := ix.audio
 	switch {
-	case a == nil:
-		return 0
-	case n <= 0:
+	case ix.audio == nil || n <= 0:
 		return 0
 	case n >= len(ix.segStart):
-		return len(a.samples)
+		return len(ix.audio.samples)
 	}
-	b := ix.video.presentation(ix.segStart[n])
+	return ix.audioAt(ix.video.presentation(ix.segStart[n]))
+}
+
+// audioAt is the first audio sample whose middle is presented at or after at.
+func (ix *copyIndex) audioAt(at float64) int {
+	a := ix.audio
+	if a == nil {
+		return 0
+	}
 	half := func(i int) float64 { return float64(a.samples[i].dur) / 2 / float64(a.timescale) }
-	return sort.Search(len(a.samples), func(i int) bool { return a.presentation(i)+half(i) >= b })
+	return sort.Search(len(a.samples), func(i int) bool { return a.presentation(i)+half(i) >= at })
 }
 
 // segment is plan segment n of the remux: one fragment with the video samples
 // of the segment and the audio presented with them.
 func (ix *copyIndex) segment(n int) ([]byte, error) {
+	made, err := ix.made(n)
+	return made.body, err
+}
+
+// made is segment n, and what the file gave of it.
+func (ix *copyIndex) made(n int) (madeCopy, error) {
 	if n < 0 || n >= len(ix.segStart) {
-		return nil, errPastEnd
+		return madeCopy{}, errPastEnd
 	}
-	v := ix.video
-	v0, v1 := ix.segStart[n], len(v.samples)
+	v0, v1 := ix.segStart[n], len(ix.video.samples)
 	if n+1 < len(ix.segStart) {
 		v1 = ix.segStart[n+1]
 	}
-	f, err := os.Open(ix.path)
+	f, err := openSource(ix.path)
 	if err != nil {
-		return nil, err
+		return madeCopy{}, err
 	}
 	defer f.Close()
 	if st, err := f.Stat(); err != nil || st.Size() != ix.size || !st.ModTime().Equal(ix.mtime) {
-		return nil, errors.New("the original changed since it was indexed")
+		return madeCopy{}, errOriginalChanged
 	}
+	return ix.fragment(f, n, v0, v1, ix.audioFrom(n), ix.audioFrom(n+1))
+}
+
+// fragment is one fragment, number n+1, of the video samples [v0,v1) and the
+// audio samples [a0,a1) read from f: of a cut file those it holds whole, and
+// says so.
+func (ix *copyIndex) fragment(f io.ReaderAt, n, v0, v1, a0, a1 int) (madeCopy, error) {
 	type part struct {
 		t       *copyTrack
 		samples []copySample
 	}
-	parts := []part{{v, v.samples[v0:v1]}}
-	if a := ix.audio; a != nil {
-		if a0, a1 := ix.audioFrom(n), ix.audioFrom(n+1); a1 > a0 {
-			parts = append(parts, part{a, a.samples[a0:a1]})
+	var parts []part
+	var made madeCopy
+	add := func(t *copyTrack, samples []copySample) {
+		for i, s := range samples {
+			if s.offset+int64(s.size) > ix.size {
+				samples, made.cut = samples[:i], true
+				break
+			}
 		}
+		for _, s := range samples {
+			made.end = max(made.end, float64(s.dts+int64(s.cto)+t.base-t.media+int64(s.dur))/float64(t.timescale))
+		}
+		if len(samples) > 0 {
+			parts = append(parts, part{t, samples})
+		}
+	}
+	add(ix.video, ix.video.samples[v0:v1])
+	if len(parts) == 0 {
+		return made, fmt.Errorf("the file holds no video of segment %d", n)
+	}
+	if ix.audio != nil && a1 > a0 {
+		add(ix.audio, ix.audio.samples[a0:a1])
 	}
 	var ids []uint32
 	for _, p := range parts {
@@ -545,33 +656,38 @@ func (ix *copyIndex) segment(n int) ([]byte, error) {
 	}
 	frag, err := mp4.CreateMultiTrackFragment(uint32(n+1), ids)
 	if err != nil {
-		return nil, err
+		return made, err
 	}
 	for _, p := range parts {
 		data, err := readSampleData(f, p.samples)
 		if err != nil {
-			return nil, err
+			return made, err
 		}
 		for i, s := range p.samples {
 			flags := mp4.SyncSampleFlags
 			if !s.sync {
 				flags = mp4.SetNonSyncSampleFlags(0)
 			}
+			decode := s.dts + p.t.base
+			if decode < 0 {
+				return made, fmt.Errorf("a sample of segment %d decodes before the start", n)
+			}
 			full := mp4.FullSample{Sample: mp4.Sample{Flags: flags, Dur: s.dur, Size: s.size, CompositionTimeOffset: s.cto},
-				DecodeTime: uint64(s.dts), Data: data[i]}
+				DecodeTime: uint64(decode), Data: data[i]}
 			if err := frag.AddFullSampleToTrack(full, p.t.id); err != nil {
-				return nil, err
+				return made, err
 			}
 		}
 	}
 	var buf bytes.Buffer
 	if err := remuxStyp().Encode(&buf); err != nil {
-		return nil, err
+		return made, err
 	}
 	if err := frag.Encode(&buf); err != nil {
-		return nil, err
+		return made, err
 	}
-	return buf.Bytes(), nil
+	made.body = buf.Bytes()
+	return made, nil
 }
 
 // remuxStyp is the styp of a remuxed segment.
