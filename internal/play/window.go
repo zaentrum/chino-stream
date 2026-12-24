@@ -32,7 +32,7 @@ import (
 // and its later segments as they come, while the player plays the first.
 //
 // A production started by requests ends when nobody wants it: at once when
-// every request waiting for it has gone before any segment was installed
+// every request waiting for it has gone before its run finished any segment
 // (the client went away, as a request killed its run before), else when no
 // request has asked for a segment of the window for windowIdle (the player
 // seeked elsewhere). A warm's production runs to its end, as a warm did.
@@ -67,7 +67,7 @@ type production struct {
 
 	mu        sync.Mutex
 	changed   chan struct{} // closed and replaced whenever a file is installed
-	installs  int           // files installed so far
+	installs  int           // files installed, or waiting for the run's end
 	waiters   int           // requests waiting for a segment of it
 	last      time.Time     // when a request last asked for a segment of it
 	cancelled bool          // ended for lack of interest
@@ -81,7 +81,9 @@ type productions struct {
 	idle time.Duration
 }
 
-// installed notes a file of the window installed: the waiters look again.
+// installed notes a file of the window installed, or a segment the run has
+// finished that waits for its end (windowInstaller.whole): the waiters look
+// again, and the production is under way (leave).
 func (p *production) installed() {
 	p.mu.Lock()
 	p.installs++
@@ -91,8 +93,8 @@ func (p *production) installed() {
 }
 
 // leave is a request no longer waiting for p: when it was the last, a
-// request's production nothing of which is installed yet ends now, one that
-// is under way after windowIdle unless a request asks again.
+// request's production that has finished nothing yet ends now, one that is
+// under way after windowIdle unless a request asks again.
 func (p *production) leave() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -256,7 +258,7 @@ type windowInstaller struct {
 	key       string // the cache key (source.key)
 	quality   string // the cache namespace: the rung's, or audio-N
 	windowIdx int
-	installed func() // called for each file installed; may be nil
+	installed func() // called for each file installed or held; may be nil
 	// path is the metric path its segments count under (encode, audio); ""
 	// counts none.
 	path string
@@ -291,6 +293,12 @@ func (wi *windowInstaller) whole(path string) bool {
 	}
 	if segmentSeconds(wi.init, segment) < segmentSec-lengthTolerance {
 		wi.held = wi.next + 1
+		// The run has got this far, so it goes on when the requests waiting
+		// for it give up (leave): ended with them, every retry would start
+		// anew, and a segment that waits for the run's end would never come.
+		if wi.installed != nil {
+			wi.installed()
+		}
 		return false
 	}
 	// Asked last: the message of a cut is written before the segment is.

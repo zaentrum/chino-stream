@@ -537,3 +537,139 @@ func TestFFprobeSayingTheStorageFailed(t *testing.T) {
 		t.Errorf("probe: %v", err)
 	}
 }
+
+// lines is how many lines the file at path has: a fake's runs.
+func lines(t *testing.T, path string) int {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return strings.Count(string(b), "\n")
+}
+
+// installerSetup is the installer of a video window whose run has written its
+// init and nothing else, counting what it says it installed.
+func installerSetup(t *testing.T) (wi *windowInstaller, init []byte, installs *int) {
+	t.Helper()
+	init, err := os.ReadFile(filepath.Join(mediaDir(t), "hls", "v0", "init.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	installs = new(int)
+	wi = &windowInstaller{h: &HLSHandler{CacheDir: t.TempDir()}, tmpDir: t.TempDir(), key: "i1", quality: "high",
+		said: &toolMessages{}, installed: func() { *installs++ }}
+	writeRun(t, wi, "init.mp4", init)
+	return wi, init, installs
+}
+
+func writeRun(t *testing.T, wi *windowInstaller, name string, b []byte) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(wi.tmpDir, name), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// While a run goes on, a segment as long as the grid's, a video or audio frame
+// short of it included (5.964 s at 23.976 frames a second), is installed; a
+// shorter one waits for the run to end, and is said to wait once.
+func TestWhichSegmentsAreInstalledWhileTheRunGoesOn(t *testing.T) {
+	for seconds, whole := range map[float64]bool{6: true, 5.964: true, 5.81: true, 5.7: false, 3: false} {
+		wi, init, installs := installerSetup(t)
+		writeRun(t, wi, "seg_0.m4s", fmp4Segment(t, init, seconds, "seg"))
+		for range 3 {
+			if err := wi.install(false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := statOK(wi.h.cachePath("i1", "high", "0")); got != whole {
+			t.Errorf("%v s: installed %v, want %v", seconds, got, whole)
+		}
+		// The init and the segment, or the segment's wait alone.
+		if want := map[bool]int{true: 2, false: 1}[whole]; *installs != want {
+			t.Errorf("%v s: %d times said, want %d", seconds, *installs, want)
+		}
+	}
+}
+
+// An init ffmpeg is still writing names no track: the segment is not judged by
+// it, and is installed once the init is whole.
+func TestAHalfWrittenInit(t *testing.T) {
+	wi, init, _ := installerSetup(t)
+	writeRun(t, wi, "seg_0.m4s", fmp4Segment(t, init, segmentSec, "seg"))
+	writeRun(t, wi, "init.mp4", init[:20])
+	if err := wi.install(false); err != nil {
+		t.Fatal(err)
+	}
+	if statOK(wi.h.cachePath("i1", "high", "0")) {
+		t.Fatal("installed by half an init")
+	}
+	writeRun(t, wi, "init.mp4", init)
+	if err := wi.install(false); err != nil {
+		t.Fatal(err)
+	}
+	if !statOK(wi.h.cachePath("i1", "high", "0")) {
+		t.Error("not installed once the init is whole")
+	}
+}
+
+// A run whose first segment waits for its end goes on when the request that
+// waits for it gives up: the next one finds it, and no run is started anew.
+func TestAHeldSegmentKeepsItsRun(t *testing.T) {
+	captureLog(t)
+	h, src, state := windowSetup(t, `
+echo run >> "$state/runs"
+cp "$state/cut" "$out/seg_0.m4s"
+echo x > "$state/wrote"
+while [ ! -e "$state/go" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.01; done`)
+	ctx, cancel := context.WithCancel(context.Background())
+	got := make(chan error, 1)
+	go func() { got <- h.ensureVideoWindow(ctx, src, "high", QualityLadder["high"], 0, 0, 0) }()
+	for deadline := time.Now().Add(10 * time.Second); !statOK(filepath.Join(state, "wrote")); {
+		if time.Now().After(deadline) {
+			t.Fatal("the run wrote no segment")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // the installer looks every installPoll
+	cancel()
+	if err := <-got; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the request given up: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "go"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.wantWindow(t, src, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n := lines(t, filepath.Join(state, "runs")); n != 1 {
+		t.Errorf("%d runs, want 1", n)
+	}
+}
+
+// A copied segment a frame short of the plan is kept; one shorter is not.
+func TestHowShortACopiedSegmentMayBe(t *testing.T) {
+	captureLog(t)
+	h, state := copySetup(t)
+	init, err := os.ReadFile(filepath.Join(mediaDir(t), "hls", "v0", "init.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "short"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for seg, c := range map[string]struct {
+		seconds float64
+		kept    bool
+	}{"0": {5.9, true}, "1": {5.7, false}} {
+		if err := os.WriteFile(filepath.Join(state, "cut"), fmp4Segment(t, init, c.seconds, "cut"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if w := get(h, "/api/play/i1/copy/"+seg+".m4s"); w.Code != 200 {
+			t.Fatalf("segment %s: %d", seg, w.Code)
+		}
+		if got := statOK(h.cachePath("i1", "copy-"+copyPipelineVersion, seg)); got != c.kept {
+			t.Errorf("%v s of 6: kept %v, want %v", c.seconds, got, c.kept)
+		}
+	}
+}
