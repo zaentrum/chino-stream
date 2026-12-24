@@ -28,6 +28,17 @@ func TestStorageMessages(t *testing.T) {
 		"[in#0/matroska,webm @ 0x1] Error during demuxing: Transport endpoint is not connected",
 		"[vist#0:0/h264 @ 0x1] Task finished with error code: -5 (Input/output error)",
 		"Error retrieving a packet from demuxer: Host is down",
+		"/media/a.ts: No route to host",
+		"/media/a.ts: Network is down",
+		"/media/a.ts: Network is unreachable",
+		"/media/a.ts: Connection reset by peer",
+		"[in#0/matroska,webm @ 0x1] Error during demuxing: Remote I/O error",
+		"[in#0/matroska,webm @ 0x1] Error during demuxing: Software caused connection abort",
+		"[in#0/matroska,webm @ 0x1] Error during demuxing: Link has been severed",
+		// Lines longer than what is kept of one, the second cut as its end
+		// arrives: the end is what is kept.
+		"/media/" + strings.Repeat("a", 3*maxMessage) + ": Input/output error",
+		"/media/" + strings.Repeat("a", 2*maxMessage-len("/media/")-len(": Input/output error")+6) + ": Input/output error",
 	} {
 		m := &toolMessages{}
 		// Written in pieces, the last line not yet ended.
@@ -546,6 +557,23 @@ func lines(t *testing.T, path string) int {
 		t.Fatal(err)
 	}
 	return strings.Count(string(b), "\n")
+}
+
+// Each way a storage fails a read of the server's own is one, and a file that
+// is not there or not to be read is none.
+func TestStorageErrnos(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EIO, syscall.ESTALE, syscall.ENOTCONN, syscall.ETIMEDOUT,
+		syscall.EHOSTDOWN, syscall.EHOSTUNREACH, syscall.ENETDOWN, syscall.ENETUNREACH, syscall.ECONNRESET,
+		syscall.Errno(121), syscall.ECONNABORTED, syscall.ENOLINK} {
+		if !storageError(&fs.PathError{Op: "read", Path: "f", Err: errno}) {
+			t.Errorf("%d (%v) is not a storage failure", errno, errno)
+		}
+	}
+	for _, errno := range []syscall.Errno{syscall.ENOENT, syscall.EACCES, syscall.EPERM, syscall.EISDIR} {
+		if storageError(&fs.PathError{Op: "open", Path: "f", Err: errno}) {
+			t.Errorf("%v is taken for a storage failure", errno)
+		}
+	}
 }
 
 // installerSetup is the installer of a video window whose run has written its

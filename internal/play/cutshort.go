@@ -29,11 +29,16 @@ import (
 // elsewhere). A source of bad data makes none of them.
 var storageWords = regexp.MustCompile(`(?:: |\()(?:Input/output error|Stale (?:NFS )?file handle|` +
 	`Transport endpoint is not connected|Connection timed out|Host is down|No route to host|` +
-	`Network is down|Network is unreachable|Connection reset by peer)\)?$`)
+	`Network is down|Network is unreachable|Connection reset by peer|Remote I/O error|` +
+	`Software caused connection abort|Link has been severed)\)?$`)
+
+// errRemoteIO is Linux's EREMOTEIO, which package syscall names there only.
+const errRemoteIO = syscall.Errno(121)
 
 // storageErrnos are the same failures as a read of the server's own has them.
 var storageErrnos = []syscall.Errno{syscall.EIO, syscall.ESTALE, syscall.ENOTCONN, syscall.ETIMEDOUT,
-	syscall.EHOSTDOWN, syscall.EHOSTUNREACH, syscall.ENETDOWN, syscall.ENETUNREACH, syscall.ECONNRESET}
+	syscall.EHOSTDOWN, syscall.EHOSTUNREACH, syscall.ENETDOWN, syscall.ENETUNREACH, syscall.ECONNRESET,
+	errRemoteIO, syscall.ECONNABORTED, syscall.ENOLINK}
 
 // errStorageRead is a source the storage failed a read of: a passing failure.
 var errStorageRead = errors.New("the storage failed a read")
