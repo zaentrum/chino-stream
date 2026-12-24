@@ -316,9 +316,10 @@ an encode, and the video is never encoded for the audio's sake:
   stereo one). An original with no track converted encodes nothing.
 - An MP4 original the client takes whole (its video and first audio track)
   stays the muxed stream copy (`copy/`) it always was; so does an MPEG-TS
-  one, its keyframes probed in the background once (read at 32 MiB/s,
-  ffprobe at the lowest CPU priority; its first session takes the ladder
-  meanwhile) and kept in `copy-index/`. The copy's timeline is the
+  one (and an MP4 mp4ff cannot read), its keyframes listed in the background
+  once from its packets' flags (read at 32 MiB/s, ffprobe at the lowest CPU
+  priority; its first session takes the ladder meanwhile) and kept in
+  `copy-index/`. The copy's timeline is the
   ladder's, from the source's start. A segment runs from one keyframe to the
   next one the plan names (at least 6 s on) and holds the sound presented
   meanwhile. An MP4's is remuxed in Go, without ffmpeg; an MPEG-TS's is
@@ -326,6 +327,25 @@ an encode, and the video is never encoded for the audio's sake:
   it, and cut out of that copy in Go. The master names the copy alone:
   another quality is another master, on the same timeline with segment
   borders of its own.
+- **The muxed copy is offered only where it plays**, else the title takes
+  the ladder. Refused are: a segment over 60 s or 256 MB (keyframes far
+  apart); an H.264 original whose keyframes are predicted pictures (a
+  periodic intra refresh); sound that stops before the last segment, and of
+  an original ffmpeg copies sound that only starts after the first one;
+  encrypted video; audio in another sample entry
+  than `mp4a`, `ac-3`, `ec-3`, `Opus` or `fLaC` (a QuickTime description of
+  `mp4a` is rewritten as MP4 has it); a second sample description, a second
+  edit of media or an edit at another speed; a sample table that claims more
+  than the file holds. Of an original ffmpeg copies, the init, the first two
+  segments and the one before the last are made before the plan is kept. An
+  MP4 whose edit list starts inside a group of pictures starts at the next
+  keyframe, at most 2 s later.
+- **The copy is the original's as it is now.** Its cache folder and the
+  `o=` the master writes into its URIs name the original's size and
+  modification time: one replaced under the same name has a copy of its
+  own, and a session opened on the old one is answered 410. A segment the
+  source gave a hole or less than the plan for is served `no-store` and not
+  kept.
 
 The stream copy (`internal/streamcopy`, `internal/mkv`):
 
@@ -560,8 +580,9 @@ The live pipeline of a session:
   the rendition's.
 - **The muxed stream copy** of an MP4: remuxed in Go, as in every mode — the
   init from the original's `moov`, each segment its samples read by byte
-  range; a fragmented original's keyframes come from its `trun` flags. An
-  original mp4ff cannot read (MPEG-TS, FLV) takes the transcode ladder.
+  range, none held whole in memory; a fragmented original's keyframes come
+  from its `trun` flags. An original mp4ff cannot read (MPEG-TS, FLV) takes
+  the transcode ladder.
 - **The stream copy** ([above](#what-an-original-plays-as)) is chino-stream's
   own in Go in every mode; with `on` an audio track it converts is the
   worker's, a job per segment of the grid in its `cpu` lane, the session
