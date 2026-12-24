@@ -55,9 +55,11 @@ type passPlan struct {
 	Segments   []passSegment `json:"segments"`
 }
 
-// copyStamp names a version of an original: its size and modification time.
+// copyStamp names a version of an original: its size and modification time,
+// the time in whole seconds, so that a share mounted again with another
+// precision ends no session.
 func copyStamp(st os.FileInfo) string {
-	return strconv.FormatInt(st.Size(), 36) + "-" + strconv.FormatInt(st.ModTime().UnixNano(), 36)
+	return strconv.FormatInt(st.Size(), 36) + "-" + strconv.FormatInt(st.ModTime().Unix(), 36)
 }
 
 // copyNamespace is the cache folder of the stream copy of the original at

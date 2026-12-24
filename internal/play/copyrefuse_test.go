@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Eyevinn/mp4ff/mp4"
 )
@@ -146,6 +147,10 @@ func TestACopyThatWouldNotPlayIsNotOffered(t *testing.T) {
 		}
 	}
 	for name, clip := range map[string]func(t *testing.T) (root, file string){
+		// Cut off its start by stream copy, keyframes every 2 s and every 10 s.
+		"edit a frame inside a GOP":      cutStart(t, ffmpeg, "0.042"),
+		"edit 1 s before a keyframe":     cutStart(t, ffmpeg, "3"),
+		"edit 7 s before a keyframe":     cutStart(t, ffmpeg, "3", "-g", "240", "-keyint_min", "240"),
 		"periodic intra refresh, mp4":    made("a.mp4", refresh),
 		"periodic intra refresh, ts":     made("a.ts", refresh),
 		"periodic intra refresh, mkv":    made("a.mkv", refresh),
@@ -210,12 +215,49 @@ func TestACopyThatWouldNotPlayIsNotOffered(t *testing.T) {
 		"sound that stops late, mp4": made("a.mp4", slices.Concat(testPicture(24, 24), testTone(20), x264Clip)),
 		"sound that stops late, ts":  made("a.ts", slices.Concat(testPicture(24, 24), testTone(20), x264Clip)),
 		"sound 10 s late, mp4":       made("a.mp4", lateSound),
+		"cut at a keyframe, mp4":     cutStart(t, ffmpeg, "4"),
 	}
 	for name, clip := range healthy {
 		t.Run("offered: "+name, func(t *testing.T) {
 			captureLog(t)
 			root, file := clip(t)
 			if uri := copyOffered(t, copyHandler(t, root, file, ffmpeg, ffprobe)); uri == "" {
+				t.Error("no copy offered")
+			}
+		})
+	}
+}
+
+// cutStart makes a plain MP4, args added to its encoding, with its start cut
+// off at ss by stream copy: an edit list.
+func cutStart(t *testing.T, ffmpeg, ss string, args ...string) func(t *testing.T) (root, file string) {
+	return func(t *testing.T) (string, string) {
+		root, whole := ffmpegClip(t, ffmpeg, "whole.mp4", slices.Concat(testPicture(14, 24), testTone(14), x264Clip, args)...)
+		file := filepath.Join(root, "a.mp4")
+		makeClip(t, ffmpeg, file, "-ss", ss, "-i", whole, "-map", "0", "-c", "copy")
+		return root, file
+	}
+}
+
+// The edit that only takes the delay of B pictures off the start, as ffmpeg and
+// an ordinary WEB-DL MP4 have it, is no start inside a group of pictures: the
+// copy is offered.
+func TestTheEditOfBPicturesIsOffered(t *testing.T) {
+	ffmpeg, ffprobe := realFFmpeg(t)
+	needEncoders(t, ffmpeg, "libx264", "aac")
+	for name, bframes := range map[string][]string{"2 B pictures": {"-bf", "2"}, "3 B pictures, a pyramid": {"-bf", "3", "-b-pyramid", "normal"}} {
+		t.Run(name, func(t *testing.T) {
+			captureLog(t)
+			root, file := ffmpegClip(t, ffmpeg, "a.mp4", slices.Concat(testPicture(14, 24), testTone(14), x264Clip, bframes)...)
+			mf, err := mp4.ReadMP4File(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vt, _ := copyTraks(mf.Moov)
+			if _, media := editOffsets(vt, mf.Moov.Mvhd.Timescale); media <= 0 {
+				t.Fatalf("this ffmpeg writes no edit for its B pictures: %d", media)
+			}
+			if copyOffered(t, copyHandler(t, root, file, ffmpeg, ffprobe)) == "" {
 				t.Error("no copy offered")
 			}
 		})
@@ -598,6 +640,51 @@ func TestAReplacedOriginalHasItsOwnCopy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The stamp counts the modification time in whole seconds: what a share
+// mounted again reports of the rest ends no session.
+func TestTheStampCountsWholeSeconds(t *testing.T) {
+	ffmpeg, ffprobe := realFFmpeg(t)
+	needEncoders(t, ffmpeg, "libx264", "aac")
+	captureLog(t)
+	root, file := plainClip(t, ffmpeg, "a.mp4")
+	h := copyHandler(t, root, file, ffmpeg, ffprobe)
+	base := time.Unix(1_700_000_000, 0)
+	setTime := func(at time.Time) {
+		if err := os.Chtimes(file, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setTime(base)
+	_, stamp, err := copyNamespace(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := func(what string, code int) {
+		for _, leaf := range []string{"index.m3u8", "init.mp4", "0.m4s"} {
+			if w := get(h, "/api/play/i1/copy/"+leaf+"?o="+stamp); w.Code != code {
+				t.Errorf("%s: %s %d, want %d", what, leaf, w.Code, code)
+			}
+		}
+	}
+	want("as it was", http.StatusOK)
+	for _, later := range []time.Duration{100 * time.Nanosecond, 900 * time.Millisecond} {
+		setTime(base.Add(later))
+		want(later.String()+" later", http.StatusOK)
+	}
+	setTime(base.Add(time.Second))
+	want("a second later", http.StatusGone)
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A box of nothing more.
+	if err := os.WriteFile(file, append(b, 0, 0, 0, 8, 'f', 'r', 'e', 'e'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setTime(base)
+	want("another size", http.StatusGone)
 }
 
 // A segment made before is served without the original's index being read.

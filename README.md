@@ -336,16 +336,17 @@ an encode, and the video is never encoded for the audio's sake:
   than `mp4a`, `ac-3`, `ec-3`, `Opus` or `fLaC` (a QuickTime description of
   `mp4a` is rewritten as MP4 has it); a second sample description, a second
   edit of media or an edit at another speed; a sample table that claims more
-  than the file holds. Of an original ffmpeg copies, the init, the first two
-  segments and the one before the last are made before the plan is kept. An
-  MP4 whose edit list starts inside a group of pictures starts at the next
-  keyframe, at most 2 s later.
+  than the file holds; an MP4 whose edit list starts inside a group of
+  pictures (its start cut off without converting it; the edit that only takes
+  the delay of B pictures off is none). Of an original ffmpeg copies, the
+  init, the first two segments and the one before the last are made before the
+  plan is kept.
 - **The copy is the original's as it is now.** Its cache folder and the
   `o=` the master writes into its URIs name the original's size and
-  modification time: one replaced under the same name has a copy of its
-  own, and a session opened on the old one is answered 410. A segment the
-  source gave a hole or less than the plan for is served `no-store` and not
-  kept.
+  modification time in whole seconds: one replaced under the same name has a
+  copy of its own, and a session opened on the old one is answered 410. A
+  segment the source gave a hole or less than the plan for is served
+  `no-store` and not kept.
 
 The stream copy (`internal/streamcopy`, `internal/mkv`):
 

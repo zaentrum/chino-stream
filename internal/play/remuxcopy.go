@@ -58,9 +58,9 @@ const (
 	maxCopySegmentBytes = 256 << 20
 )
 
-// maxStartGap is the longest a copy may start after its source does: hls.js
-// jumps a gap at the start of up to this.
-const maxStartGap = 2.0
+// editSlack is how far before the start of an MP4 its first keyframe may be
+// presented: a rounding, not a picture.
+const editSlack = 0.001
 
 // isoBMFF says whether ffprobe's format name is an ISO base media file
 // (MP4, MOV, M4V, 3GP): what mp4ff reads.
@@ -236,10 +236,16 @@ func buildCopyIndex(path string, durationMs, originNs int64) (*copyIndex, error)
 	if err := playableEntries(vt, at); err != nil {
 		return nil, err
 	}
-	ix.startAtKeyframe()
 	kf, kfIdx := ix.video.keyframes()
 	if len(kf) == 0 {
 		return nil, errors.New("the video track has no sync sample")
+	}
+	// An edit list that starts inside a group of pictures: a browser drops
+	// the keyframe before the start, and with it every picture up to the next
+	// one, under sound. Without those samples a player counts from the first
+	// one left, with the edit on top.
+	if kf[0] < -editSlack {
+		return nil, refuseCopy("the edit list starts inside a group of pictures")
 	}
 	segs, starts := groupKeyframes(kf, durationMs)
 	if len(segs) == 0 {
@@ -294,32 +300,6 @@ func playableEntries(vt, at *mp4.TrakBox) error {
 		}
 	}
 	return nil
-}
-
-// startAtKeyframe drops what comes before the first keyframe presented from 0
-// on, of both tracks, where an edit list starts inside a group of pictures
-// and that keyframe is at most maxStartGap in: a browser drops the keyframe
-// before the start, and with it every picture up to the next one, under
-// sound.
-func (ix *copyIndex) startAtKeyframe() {
-	const slack = 0.05 // less than a frame at 24 a second
-	times, samples := ix.video.keyframes()
-	if len(times) == 0 || times[0] >= -slack {
-		return
-	}
-	for i, t := range times {
-		if t < -slack {
-			continue
-		}
-		if t > maxStartGap {
-			return
-		}
-		if a := ix.audio; a != nil {
-			a.samples = a.samples[ix.audioAt(t):]
-		}
-		ix.video.samples = ix.video.samples[samples[i]:]
-		return
-	}
 }
 
 // startingPictures refuses an H.264 video whose first segments after the

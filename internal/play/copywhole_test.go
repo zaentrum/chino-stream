@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/Eyevinn/mp4ff/mp4"
 )
 
 // Every segment of the muxed stream copy (copy/) of a whole clip, against the
@@ -30,9 +32,8 @@ type madeClip struct {
 	audioSeconds  int // 0: seconds
 	movflags      string
 	onlyOpenGOPHs bool
-	leading       bool    // HEVC: 11 pictures lead each keyframe, not 3 at most
-	trim          float64 // cut off its start by stream copy: an edit list
-	clock         int     // the seconds its timestamps start at
+	leading       bool // HEVC: 11 pictures lead each keyframe, not 3 at most
+	clock         int  // the seconds its timestamps start at
 }
 
 func (c madeClip) make(t *testing.T, ffmpeg string) (root, file string) {
@@ -89,13 +90,31 @@ func (c madeClip) make(t *testing.T, ffmpeg string) (root, file string) {
 		args = append(args, "-output_ts_offset", strconv.Itoa(c.clock))
 	}
 	run(t, ffmpeg, append(args, "-y", file)...)
-	if c.trim > 0 {
-		whole := file
-		file = filepath.Join(root, "cut-"+c.name)
-		run(t, ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", strconv.FormatFloat(c.trim, 'f', -1, 64),
-			"-i", whole, "-map", "0", "-c", "copy", file)
-	}
 	return root, file
+}
+
+// startOf is where the first segment seg of a copy with init starts for a
+// player that counts from its decode time (hls.js): the earliest of its
+// tracks' decode times less the track's edit.
+func startOf(t *testing.T, init, seg []byte) float64 {
+	t.Helper()
+	f, err := mp4.DecodeFile(bytes.NewReader(append(append([]byte(nil), init...), seg...)))
+	if err != nil || f.Init == nil || len(f.Segments) == 0 {
+		t.Fatalf("the first segment with its init: %v", err)
+	}
+	start := math.Inf(1)
+	for _, trak := range f.Init.Moov.Traks {
+		_, media := editOffsets(trak, f.Init.Moov.Mvhd.Timescale)
+		for _, fragment := range f.Segments[0].Fragments {
+			for _, traf := range fragment.Moof.Trafs {
+				if traf.Tfhd.TrackID == trak.Tkhd.TrackID {
+					decode := int64(traf.Tfdt.BaseMediaDecodeTime()) - media
+					start = min(start, float64(decode)/float64(trak.Mdia.Mdhd.Timescale))
+				}
+			}
+		}
+	}
+	return start
 }
 
 // pkt is one packet as ffprobe shows it.
@@ -176,26 +195,6 @@ func checkWholeCopy(t *testing.T, h *HLSHandler, ffmpeg, ffprobe, file string) {
 	}
 	run(t, ffmpeg, append(args, ref)...)
 	want := packetsOf(t, ffprobe, ref)
-	// Of an original whose start an edit list cuts off inside a group of
-	// pictures, the copy starts at the first keyframe after the cut, from, both
-	// tracks: what the source presents from there on is compared, its picture
-	// within the part of a frame ffmpeg moves it onto the cut by.
-	cut, from, near := strings.HasPrefix(filepath.Base(file), "cut-"), 0.0, 0.002
-	if cut {
-		near = 0.005
-	}
-	// half is half a frame of the sound: the copy's starts with the frame whose
-	// middle is at from or after it.
-	const half = 0.012
-	shown := func(typ string, ps []pkt) (out []pkt) {
-		for _, p := range ps {
-			if !cut || p.pts >= from-near || typ == "audio" && p.pts >= from-half {
-				out = append(out, p)
-			}
-		}
-		return out
-	}
-
 	pl := get(h, "/api/play/i1/copy/index.m3u8")
 	if pl.Code != 200 {
 		t.Fatalf("playlist: %d %q", pl.Code, pl.Body)
@@ -217,14 +216,6 @@ func checkWholeCopy(t *testing.T, h *HLSHandler, ffmpeg, ffprobe, file string) {
 			t.Fatalf("segment %d asked first: %d %q", i, w.Code, w.Body)
 		}
 	}
-	if cut {
-		w := get(h, "/api/play/i1/copy/"+plan[0].uri)
-		v := packetsOf(t, ffprobe, writeTemp(t, "seg.mp4", append(append([]byte(nil), init.Body.Bytes()...), w.Body.Bytes()...)))["video"]
-		if len(v) == 0 || v[0].pts <= 0 || v[0].pts > maxStartGap {
-			t.Fatalf("the copy of a cut start starts with %+v", v[:min(1, len(v))])
-		}
-		from = v[0].pts
-	}
 	for i, s := range plan {
 		w := get(h, "/api/play/i1/copy/"+s.uri)
 		if w.Code != 200 {
@@ -234,6 +225,14 @@ func checkWholeCopy(t *testing.T, h *HLSHandler, ffmpeg, ffprobe, file string) {
 			t.Errorf("segment %d of a healthy source: Cache-Control %q", i, cc)
 		}
 		joined = append(joined, w.Body.Bytes()...)
+		if i == 0 {
+			// ffprobe shows the times the edit gives; a player counts from the
+			// first segment's decode time, the edit taken off: the two agree
+			// within the pictures a decoder holds back.
+			if at := startOf(t, init.Body.Bytes(), w.Body.Bytes()); at < s.start-0.15 || at > s.start+0.001 {
+				t.Errorf("segment 0: decode time less edit is %.3f s, the playlist says %.3f", at, s.start)
+			}
+		}
 		got := packetsOf(t, ffprobe, writeTemp(t, "seg.mp4", append(append([]byte(nil), init.Body.Bytes()...), w.Body.Bytes()...)))
 		end := s.start + s.dur
 		v := got["video"]
@@ -248,7 +247,7 @@ func checkWholeCopy(t *testing.T, h *HLSHandler, ffmpeg, ffprobe, file string) {
 			t.Errorf("segment %d starts at %.3f, the plan says %.3f", i, v[0].pts, s.start)
 		}
 		for typ, ps := range got {
-			total[typ] += len(shown(typ, ps))
+			total[typ] += len(ps)
 			for _, p := range ps {
 				if i > 0 && p.pts < s.start-frame && !(typ == "video" && p.dts >= v[0].dts) ||
 					i < len(plan)-1 && p.pts >= end+frame {
@@ -272,7 +271,7 @@ func checkWholeCopy(t *testing.T, h *HLSHandler, ffmpeg, ffprobe, file string) {
 	file2 := writeTemp(t, "copy.mp4", joined)
 	got := packetsOf(t, ffprobe, file2)
 	for typ, src := range want {
-		src, joined := shown(typ, src), shown(typ, got[typ])
+		joined := got[typ]
 		if len(joined) != len(src) || total[typ] != len(src) {
 			t.Errorf("%s: %d packets joined, %d over the segments, %d in the source", typ, len(joined), total[typ], len(src))
 		}
@@ -282,7 +281,7 @@ func checkWholeCopy(t *testing.T, h *HLSHandler, ffmpeg, ffprobe, file string) {
 				t.Errorf("%s packet %d (at %.3f) is not the source's (at %.3f): a gap or an overlap", typ, i, g.pts, src[i].pts)
 				break
 			}
-			if math.Abs(g.pts-src[i].pts) > near {
+			if math.Abs(g.pts-src[i].pts) > 0.002 {
 				t.Errorf("%s packet %d at %.4f, in the source at %.4f", typ, i, g.pts, src[i].pts)
 				break
 			}
@@ -331,7 +330,6 @@ func wholeCopyClips() map[string]madeClip {
 		"mp4, HEVC, no sound":     {name: "l.mp4", video: "libx265", seconds: 20, onlyOpenGOPHs: true, leading: true},
 		"mp4, AC-3":               {name: "g.mp4", video: "libx264", audio: "ac3", seconds: 20},
 		"mp4, fragmented":         {name: "i.mp4", video: "libx264", audio: "aac", seconds: 20, movflags: "+frag_keyframe+empty_moov"},
-		"mp4, start cut off":      {name: "k.mp4", video: "libx264", audio: "aac", seconds: 23, trim: 3},
 		"mp4, MP3":                {name: "j.mp4", video: "libx264", audio: "libmp3lame", seconds: 20},
 		"mp4, no sound":           {name: "h.mp4", video: "libx264", seconds: 20},
 		"mkv":                     {name: "a.mkv", video: "libx264", audio: "aac", seconds: 20},
