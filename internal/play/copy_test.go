@@ -196,6 +196,13 @@ func tiles(t *testing.T, ffprobe, file, stream string) (firstPTS float64) {
 // where ffmpeg 9.0's shows the trun's.
 func boxTiling(t *testing.T, file, stream string) {
 	t.Helper()
+	boxTilingWithin(t, file, stream, 0)
+}
+
+// boxTilingWithin is boxTiling with a fragment's edge out by slack of the
+// track's ticks allowed.
+func boxTilingWithin(t *testing.T, file, stream string, slack uint64) {
+	t.Helper()
 	b, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
@@ -214,7 +221,7 @@ func boxTiling(t *testing.T, file, stream string) {
 				t.Fatal(err)
 			}
 			for _, smp := range samples {
-				if n > 0 && smp.DecodeTime != end {
+				if n > 0 && max(smp.DecodeTime, end)-min(smp.DecodeTime, end) > slack {
 					t.Errorf("%s: sample %d decodes at %d, the one before ends at %d", stream, n, smp.DecodeTime, end)
 					return
 				}
