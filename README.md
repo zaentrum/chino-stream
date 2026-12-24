@@ -31,6 +31,7 @@ internal/play/                  # playback core
   passthrough.go                #   direct-play passthrough
   hls.go / transcode.go         #   on-demand HLS + ffmpeg/NVENC encoder args
   source.go                     #   what on-the-fly reads: the original, else the package
+  hidden.go                     #   the hidden pictures a cut package's video begins with
   window.go                     #   a window's segments served as ffmpeg finishes them
   liveworker.go / live.go       #   the live worker: its calls, and the live pipeline of the on-the-fly routes
   liveshadow.go                 #   LIVE_WORKER_MODE shadow's checks
@@ -283,6 +284,14 @@ transcode; an embedded subtitle is the package's
 WebVTT of that stream. A title whose package katalog-api names but the
 storage does not have complete, and without an original, answers 404 "not
 playable: the original was retired and its package is missing".
+
+A package of an MP4 cut without converting keeps the pictures from before the
+cut, one tick (1/90000 s or less) each, at the start of its video. The first
+window of such a package is encoded from the first picture after the cut, at
+the rendition's picture rate: ffmpeg decodes the hidden pictures and its
+first filter drops them. Only the first segment's sample durations are read
+for them; where they can't be read, or every picture of the segment lasts one
+tick, the window is encoded as any other and the log says so.
 
 A window of the on-the-fly pipeline is ten 6 s segments encoded by one
 ffmpeg run; each segment is served as soon as it is finished, so the first

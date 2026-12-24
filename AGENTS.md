@@ -37,7 +37,7 @@ The workflow `.github/workflows/build.yml` runs on every pull request and on
 main: `go build ./...` and `go vet ./...`, then it installs the ffmpeg the
 image ships, by the same URL and sha256, and then `go test ./...`. The tests
 that remux, probe and transcode need `ffmpeg` and `ffprobe` on the `PATH` and
-skip without them (78 tests in `internal/mkv`, `internal/play` and
+skip without them (83 tests in `internal/mkv`, `internal/play` and
 `internal/streamcopy`); some also skip when the ffmpeg has no libx264,
 libx265, aac, ac3, eac3, mp2 or libmp3lame. They compare what
 chino-stream serves with what ffmpeg makes, so their results depend on the

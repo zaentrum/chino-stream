@@ -1209,7 +1209,15 @@ func (h *HLSHandler) transcodeVideoWindow(ctx context.Context, src *source, qual
 		"-t", strconv.Itoa(windowDurSec),
 		"-map", "0:v:0",
 	)
-	args = append(args, videoEncoderArgs(ql, h.TranscodePreset, isHDR, useNvenc, h.NVENCPreset, h.NVENCCQ, srcW, srcH, maxHeight)...)
+	encoder := videoEncoderArgs(ql, h.TranscodePreset, isHDR, useNvenc, h.NVENCPreset, h.NVENCCQ, srcW, srcH, maxHeight)
+	// A cut package's first window leaves out the hidden pictures (hidden.go):
+	// only the first segment has any, so no other window reads them.
+	if src.fromPackage() && windowStartSec == 0 {
+		if encoder, err = src.pastHidden(encoder); err != nil {
+			return "", err
+		}
+	}
+	args = append(args, encoder...)
 	args = append(args,
 		// Shift output PTS so segments declare absolute timeline.
 		"-output_ts_offset", strconv.Itoa(windowStartSec),
