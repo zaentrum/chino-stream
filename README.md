@@ -467,10 +467,12 @@ at a time reads an original. Of ffmpeg's extractions two run at once, with
 30 minutes each. Of the worker's calls run as many as it has subtitle slots
 (its `/v1/status`, the lane `subtitle`), with 30 minutes each; a worker
 without such slots gets one at a time, with 120 s, since it reads subtitles in
-the slots it makes audio in. At most 64 jobs run or wait, shutdown ends them,
-and a job that failed is forgotten: the next request makes another. Without
-`HLS_CACHE_DIR` there is nowhere to keep a document, and it is made for its
-request alone.
+the slots it makes audio in. At most 64 jobs run or wait, 8 of them for one
+original, so that asking one title from many positions leaves room for another;
+a request past either is told to come again. Waiting jobs have their turns in
+the order they came. Shutdown ends them, and a job that failed is forgotten:
+the next request makes another. Without `HLS_CACHE_DIR` there is nowhere to
+keep a document, and it is made for its request alone.
 
 ## Quality names
 

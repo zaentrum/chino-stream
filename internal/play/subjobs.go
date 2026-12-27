@@ -30,8 +30,11 @@ const (
 	subtitleFileDeadline = 30 * time.Minute
 	// subtitleFFmpegJobs is how many ffmpeg subtitle extractions run at once.
 	subtitleFFmpegJobs = 2
-	// subtitlePending bounds the jobs running and waiting for their turn.
-	subtitlePending = 64
+	// subtitlePending bounds the jobs running and waiting for their turn,
+	// subtitlePendingPerSource those of one original: a viewer may ask for any
+	// number of positions, and another title's document still gets a job.
+	subtitlePending          = 64
+	subtitlePendingPerSource = 8
 	// subtitleStop is how long Close waits for the jobs to end.
 	subtitleStop = 10 * time.Second
 )
@@ -51,13 +54,16 @@ type SubtitleJobs struct {
 
 	mu      sync.Mutex
 	jobs    map[string]*subtitleJob // by the document's cache file
-	reading map[string]bool         // the files a job reads now
+	pending map[string]int          // how many of them each original has
+	queue   []*subtitleJob          // those waiting for their turn, first come first
+	reading map[string]bool         // the originals a job reads now
 	running int
-	ended   chan struct{} // closed, and made anew, when a running job ends
 }
 
 // subtitleJob is one document being made.
 type subtitleJob struct {
+	work subtitleWork
+	turn chan struct{} // closed when the job may read
 	done chan struct{}
 	err  error // read after done
 }
@@ -78,7 +84,7 @@ type subtitleWork struct {
 func NewSubtitleJobs() *SubtitleJobs {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &SubtitleJobs{wait: subtitleWait, ctx: ctx, cancel: cancel,
-		jobs: map[string]*subtitleJob{}, reading: map[string]bool{}, ended: make(chan struct{})}
+		jobs: map[string]*subtitleJob{}, pending: map[string]int{}, reading: map[string]bool{}}
 }
 
 // Close ends every job, waiting a while for them, and starts no more: a request
@@ -139,20 +145,51 @@ func (s *SubtitleJobs) job(w subtitleWork) *subtitleJob {
 	if j := s.jobs[w.file]; j != nil {
 		return j
 	}
-	if len(s.jobs) >= subtitlePending {
+	if len(s.jobs) >= subtitlePending || s.pending[w.source] >= subtitlePendingPerSource {
 		return nil
 	}
-	j := &subtitleJob{done: make(chan struct{})}
+	j := &subtitleJob{work: w, turn: make(chan struct{}), done: make(chan struct{})}
 	s.jobs[w.file] = j
+	s.pending[w.source]++
+	s.queue = append(s.queue, j)
+	s.next()
 	s.wg.Add(1)
-	go s.run(j, w)
+	go s.run(j)
 	return j
 }
 
-// run waits for w's turn, makes its document and ends its job.
-func (s *SubtitleJobs) run(j *subtitleJob, w subtitleWork) {
+// next gives waiting jobs their turns, in the order they came: one job at a
+// time reads an original, and no more jobs run than the one taking its turn
+// allows. A job whose original is being read waits without holding up those
+// behind it; one that has to wait for a place does. The caller holds s.mu.
+func (s *SubtitleJobs) next() {
+	waiting := s.queue[:0]
+	for i, j := range s.queue {
+		if s.reading[j.work.source] {
+			waiting = append(waiting, j)
+			continue
+		}
+		if s.running >= max(1, j.work.atOnce) {
+			waiting = append(waiting, s.queue[i:]...)
+			break
+		}
+		s.reading[j.work.source] = true
+		s.running++
+		close(j.turn)
+	}
+	clear(s.queue[len(waiting):])
+	s.queue = waiting
+}
+
+// run waits for j's turn, makes its document and ends it.
+func (s *SubtitleJobs) run(j *subtitleJob) {
 	defer s.wg.Done()
-	err := s.turn(w)
+	w := j.work
+	select {
+	case <-j.turn:
+	case <-s.ctx.Done():
+	}
+	err := s.ctx.Err()
 	if err == nil {
 		t0 := time.Now()
 		// The job before this one may have made it.
@@ -161,49 +198,30 @@ func (s *SubtitleJobs) run(j *subtitleJob, w subtitleWork) {
 			err = w.make(ctx)
 			cancel()
 		}
-		s.mu.Lock()
-		delete(s.reading, w.source)
-		s.running--
-		close(s.ended)
-		s.ended = make(chan struct{})
-		s.mu.Unlock()
 		if d := time.Since(t0); d > s.wait {
 			// No request may be left to hear of it.
 			log.Printf("subtitle %s: job ended after %s: %v", w.label, d.Round(time.Second), err)
 		}
 	}
 	// A job the shutdown ended did not fail: it is to be asked for again.
-	if err != nil && s.ctx.Err() != nil {
+	// After a shutdown no turn is given, so what it held stays held.
+	shut := s.ctx.Err() != nil
+	if err != nil && shut {
 		err = errSubtitlePending
 	}
 	s.mu.Lock()
 	delete(s.jobs, w.file)
+	if s.pending[w.source]--; s.pending[w.source] == 0 {
+		delete(s.pending, w.source)
+	}
+	if !shut {
+		delete(s.reading, w.source)
+		s.running--
+		s.next()
+	}
 	s.mu.Unlock()
 	j.err = err
 	close(j.done)
-}
-
-// turn waits until no job reads w's source and fewer than w.atOnce jobs run.
-func (s *SubtitleJobs) turn(w subtitleWork) error {
-	for {
-		s.mu.Lock()
-		if err := s.ctx.Err(); err != nil {
-			s.mu.Unlock()
-			return err
-		}
-		if !s.reading[w.source] && s.running < max(1, w.atOnce) {
-			s.reading[w.source] = true
-			s.running++
-			s.mu.Unlock()
-			return nil
-		}
-		ended := s.ended
-		s.mu.Unlock()
-		select {
-		case <-ended:
-		case <-s.ctx.Done():
-		}
-	}
 }
 
 // subtitleLater answers a request whose document is not there yet.

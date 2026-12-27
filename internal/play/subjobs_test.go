@@ -3,10 +3,12 @@ package play
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -262,6 +264,95 @@ func TestSubtitleJobsTakeTurns(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// documents asks jobs for documents of originals by hand: their jobs take
+// turns of atOnce, note their names in made and end when release is closed.
+type documents struct {
+	jobs    *SubtitleJobs
+	dir     string
+	atOnce  int
+	release chan struct{}
+
+	mu   sync.Mutex
+	made []string
+}
+
+func newDocuments(t *testing.T, atOnce int) *documents {
+	t.Helper()
+	d := &documents{jobs: NewSubtitleJobs(), dir: t.TempDir(), atOnce: atOnce, release: make(chan struct{})}
+	d.jobs.wait = time.Millisecond
+	t.Cleanup(d.jobs.Close)
+	return d
+}
+
+// ask asks for the document name of the original source. A job of a held
+// original ends only on release; another's at once.
+func (d *documents) ask(source, name string, held bool) error {
+	file := filepath.Join(d.dir, name+".vtt")
+	return d.jobs.do(context.Background(), subtitleWork{file: file, source: source, label: name, atOnce: d.atOnce,
+		limit: time.Minute, make: func(ctx context.Context) error {
+			if held {
+				select {
+				case <-d.release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			d.mu.Lock()
+			d.made = append(d.made, name)
+			d.mu.Unlock()
+			return os.WriteFile(file, []byte("WEBVTT\n\n"), 0o644)
+		}})
+}
+
+func (d *documents) done() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.made...)
+}
+
+// Any number of positions asked of one original leaves the jobs free for
+// others: another title's document is made while they wait.
+func TestOneOriginalDoesNotFillTheSubtitleJobs(t *testing.T) {
+	captureLog(t)
+	d := newDocuments(t, 2)
+	for i := range 3 * subtitlePending {
+		_ = d.ask("a.mkv", fmt.Sprintf("a%d", i), true)
+	}
+	_ = d.ask("b.mkv", "b", false)
+	until(t, "document of another title", func() bool { return len(d.done()) == 1 })
+	if made := d.done(); made[0] != "b" {
+		t.Errorf("made %v", made)
+	}
+	close(d.release)
+	until(t, "the held jobs", func() bool { return len(d.done()) == 1+subtitlePendingPerSource })
+	time.Sleep(50 * time.Millisecond)
+	if n := len(d.done()); n != 1+subtitlePendingPerSource {
+		t.Errorf("%d documents, want those of %d jobs of one original and one more", n, subtitlePendingPerSource)
+	}
+	// The original's share is free again.
+	_ = d.ask("a.mkv", "later", false)
+	until(t, "a later document", func() bool { return slices.Contains(d.done(), "later") })
+}
+
+// Waiting jobs have their turns in the order they came.
+func TestSubtitleJobsRunInTheOrderTheyCame(t *testing.T) {
+	captureLog(t)
+	d := newDocuments(t, 1)
+	var want []string
+	for i := range 8 {
+		for _, source := range []string{"a", "b", "c"} {
+			name := fmt.Sprintf("%s%d", source, i)
+			want = append(want, name)
+			_ = d.ask(source+".mkv", name, true)
+		}
+	}
+	close(d.release)
+	until(t, "documents", func() bool { return len(d.done()) == len(want) })
+	if made := d.done(); !slices.Equal(made, want) {
+		t.Errorf("made in the order %v", made)
 	}
 }
 
