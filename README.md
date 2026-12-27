@@ -452,6 +452,26 @@ any container but Matroska, WebM, MP4, QuickTime and AVI) a bad place near the e
 refuse the title: it is probed again for every request and plays as far as that probe says, and
 no stream-copy plan is made of it, so it is encoded.
 
+### Embedded subtitles
+
+An original's embedded subtitle (`/api/play/{itemId}/subtitles/{idx}.vtt`,
+with `?t=` from there on) is made by the live worker, or by ffmpeg with
+`LIVE_WORKER_MODE` off. A worker reads a file that has a usable index in
+seconds; reading one through takes minutes for a large one. So each document
+is made by a job of its own, which goes on when the request that began it
+ends; its result is cached, and requests for the same document wait for that
+job instead of starting another. A request waits 25 s, short of the 30 s a
+player waits, and is then answered 503 with `Retry-After: 5` and
+`Cache-Control: no-store`; the document is there once the job is done. One job
+at a time reads an original. Of ffmpeg's extractions two run at once, with
+30 minutes each. Of the worker's calls run as many as it has subtitle slots
+(its `/v1/status`, the lane `subtitle`), with 30 minutes each; a worker
+without such slots gets one at a time, with 120 s, since it reads subtitles in
+the slots it makes audio in. At most 64 jobs run or wait, shutdown ends them,
+and a job that failed is forgotten: the next request makes another. Without
+`HLS_CACHE_DIR` there is nowhere to keep a document, and it is made for its
+request alone.
+
 ## Quality names
 
 chino-stream names every quality step by one fixed table of heights, so a
@@ -580,7 +600,8 @@ The live pipeline of a session:
   `POST /v1/init`. Serving segment *k*, the next three are asked for at
   prefetch priority; a master's or `/prewarm`'s warm asks for the init and
   three segments from `t`. Deadlines: 12 s a playhead segment, 10 s an init,
-  30 s a prefetch, 120 s a subtitle; a playhead call the worker has no slot
+  30 s a prefetch, and for a subtitle what
+  [its job](#embedded-subtitles) has; a playhead call the worker has no slot
   for is made once more after `Retry-After`, a refused or reset connection
   once more after 200 ms. The player gets 404 for a segment the source cannot
   make (it falls back), 503 with `Retry-After`, 504, or 502. A fragment whose
@@ -598,8 +619,8 @@ The live pipeline of a session:
   worker's, a job per segment of the grid in its `cpu` lane, the session
   pinned with `lw=1` (the worker converts to stereo: no `surround{n}/`).
 - **Embedded subtitles**: an original's are the worker's (`POST
-  /v1/subtitle`; a bitmap stream is 502, as before); a package's WebVTT is
-  shifted in Go.
+  /v1/subtitle`, [as a job](#embedded-subtitles); a bitmap stream is 502, as
+  before); a package's WebVTT is shifted in Go.
 - ffprobe's header probe stays.
 
 A session keeps its pipeline: the on-the-fly master of a session sent to the
