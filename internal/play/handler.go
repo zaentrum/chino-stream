@@ -53,11 +53,22 @@ type Handler struct {
 	// stream copy indexes); nil: one of its own, without them kept.
 	HLS *HLSHandler
 
-	// subLocks dedupes concurrent ffmpeg runs for the same
-	// (item, track, startSec) so the player's 26-track mount only
-	// fires one extraction even if every <track> requests its url at
-	// the same time.
-	subLocks sync.Map // map[string]*sync.Mutex
+	// Subtitles are the jobs that make subtitle documents (subjobs.go): one
+	// per document, so the player's 26-track mount fires one extraction per
+	// track however many ask, and one per original at a time. nil: the
+	// handler's own, which nothing ends.
+	Subtitles *SubtitleJobs
+	ownJobs   sync.Once
+}
+
+// subtitles are the handler's subtitle jobs.
+func (h *Handler) subtitles() *SubtitleJobs {
+	h.ownJobs.Do(func() {
+		if h.Subtitles == nil {
+			h.Subtitles = NewSubtitleJobs()
+		}
+	})
+	return h.Subtitles
 }
 
 // bearerFrom is the bearer of the Authorization header ("Bearer <token>").
@@ -466,22 +477,46 @@ func subtitleHeaders(w http.ResponseWriter, startSec int) {
 
 // serveLiveSubtitle serves the subtitle stream idx of the original src as
 // WebVTT from ?t= on, made by the live worker (POST /v1/subtitle) and cached
-// under key in a folder of the live pipeline's. A stream the worker cannot
-// make (a bitmap one: 422) answers 502, as a failed extraction always did.
+// under key in a folder of the live pipeline's. The call is a job of its own
+// (subjobs.go): a request still waiting for it is answered 503 and finds the
+// document later. A stream the worker cannot make (a bitmap one: 422) answers
+// 502, as a failed extraction always did.
 func (h *Handler) serveLiveSubtitle(w http.ResponseWriter, r *http.Request, src string, idx int, key, label string) {
 	startSec := subtitleStart(r)
 	req := api.SubtitleRequest{Source: api.Source{Path: src}, Stream: idx, StartSec: float64(startSec)}
-	produce := func(ctx context.Context) ([]byte, error) { return h.Live.subtitleVTT(ctx, req) }
 	var body []byte
 	var err error
 	if h.CacheDir == "" {
-		body, err = produce(r.Context())
+		// Nowhere to keep a document: made for this request alone.
+		body, err = h.Live.subtitleVTT(r.Context(), req, h.Live.subtitle)
 	} else {
 		path := h.liveSubCachePath(key, idx, startSec)
-		err = h.ensureLiveSubtitle(r.Context(), path, produce)
+		// A document that is there is served without a word to the worker.
+		if !cachedDocument(path) {
+			work := subtitleWork{file: path, source: src, label: label + " (live)", atOnce: 1, limit: h.Live.subtitle}
+			// A worker with slots of its own for subtitles is given the time
+			// to read a file through, and as many jobs as it has slots. One
+			// without reads subtitles in the slots its audio segments are made
+			// in: one job at a time, as long as it allows.
+			if slots := h.Live.subtitleSlots(r.Context()); slots > 0 {
+				work.atOnce, work.limit = slots, h.Live.subtitleLong
+			}
+			work.make = func(ctx context.Context) error {
+				doc, err := h.Live.subtitleVTT(ctx, req, work.limit)
+				if err != nil {
+					return err
+				}
+				return writeFileAtomic(path, doc)
+			}
+			err = h.subtitles().do(r.Context(), work)
+		}
 		if err == nil {
 			body, err = os.ReadFile(path)
 		}
+	}
+	if errors.Is(err, errSubtitlePending) {
+		subtitleLater(w)
+		return
 	}
 	if err != nil {
 		log.Printf("subtitle %s (live): %v", label, err)
@@ -501,25 +536,6 @@ func (h *Handler) serveLiveSubtitle(w http.ResponseWriter, r *http.Request, src 
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
-}
-
-// ensureLiveSubtitle writes produce's document to path unless it is there,
-// one at a time per path.
-func (h *Handler) ensureLiveSubtitle(ctx context.Context, path string, produce func(context.Context) ([]byte, error)) error {
-	if st, err := os.Stat(path); err == nil && st.Size() > 0 {
-		return nil
-	}
-	mu := h.subLockFor(path)
-	mu.Lock()
-	defer mu.Unlock()
-	if st, err := os.Stat(path); err == nil && st.Size() > 0 {
-		return nil
-	}
-	body, err := produce(ctx)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, body)
 }
 
 // liveSubCachePath is subCachePath's folder of the live pipeline.
@@ -591,7 +607,16 @@ func (h *Handler) serveSubtitleExtract(w http.ResponseWriter, r *http.Request, s
 	}
 
 	cachePath := h.subCachePath(key, idx, startSec)
-	if err := h.ensureSubtitleCached(r.Context(), clean, idx, startSec, label, cachePath); err != nil {
+	err := h.subtitles().do(r.Context(), subtitleWork{file: cachePath, source: clean, label: label,
+		atOnce: subtitleFFmpegJobs, limit: subtitleFileDeadline,
+		make: func(ctx context.Context) error {
+			return extractSubtitle(ctx, h.FFmpegBin, clean, idx, startSec, label, cachePath)
+		}})
+	if errors.Is(err, errSubtitlePending) {
+		subtitleLater(w)
+		return
+	}
+	if err != nil {
 		log.Printf("subtitle extract %s: %v", label, err)
 		// Not for as long as the subtitle itself: the next request may get it.
 		w.Header().Set("Cache-Control", "no-store")
@@ -623,25 +648,8 @@ func (h *Handler) subCachePath(itemID string, idx, startSec int) string {
 	return filepath.Join(h.CacheDir, id, "sub-"+subPipelineVersion, leaf)
 }
 
-func (h *Handler) subLockFor(key string) *sync.Mutex {
-	mu, _ := h.subLocks.LoadOrStore(key, &sync.Mutex{})
-	return mu.(*sync.Mutex)
-}
-
-// ensureSubtitleCached writes the extracted VTT to cachePath if it's
-// missing. Concurrent callers for the same (item, idx, startSec) all
-// block on a single mutex; the loser of the lock race re-checks the
-// file on entry and serves from disk without re-running ffmpeg.
-func (h *Handler) ensureSubtitleCached(ctx context.Context, src string, idx, startSec int, label, cachePath string) error {
-	if st, err := os.Stat(cachePath); err == nil && st.Size() > 0 {
-		return nil
-	}
-	mu := h.subLockFor(cachePath)
-	mu.Lock()
-	defer mu.Unlock()
-	if st, err := os.Stat(cachePath); err == nil && st.Size() > 0 {
-		return nil
-	}
+// extractSubtitle writes the extracted VTT to cachePath, whole or not at all.
+func extractSubtitle(ctx context.Context, ffmpegBin, src string, idx, startSec int, label, cachePath string) error {
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
 		return err
 	}
@@ -650,7 +658,7 @@ func (h *Handler) ensureSubtitleCached(ctx context.Context, src string, idx, sta
 		return err
 	}
 	tmpName := tmp.Name()
-	cmd := BuildEmbeddedSubtitleFFmpeg(ctx, h.FFmpegBin, src, idx, startSec)
+	cmd := BuildEmbeddedSubtitleFFmpeg(ctx, ffmpegBin, src, idx, startSec)
 	if err := PipeFFmpegTo(cmd, tmp, label); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)

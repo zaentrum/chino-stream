@@ -26,6 +26,9 @@ func main() {
 	defer stop()
 
 	cat := catalog.New(cfg.KatalogAPIBaseURL)
+	// Subtitle documents are made apart from the requests for them; ended
+	// below, at shutdown.
+	subtitles := play.NewSubtitleJobs()
 
 	handler, err := streamhttp.NewRouter(streamhttp.Deps{
 		Catalog:          cat,
@@ -44,6 +47,7 @@ func main() {
 		LiveWorkerURL:    cfg.LiveWorkerURL,
 		LiveWorkerToken:  cfg.LiveWorkerToken,
 		LiveWorkerMode:   cfg.LiveWorkerMode,
+		Subtitles:        subtitles,
 	})
 	if err != nil {
 		log.Fatalf("router: %v", err)
@@ -66,6 +70,8 @@ func main() {
 	log.Println("shutdown initiated")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	// First, so that a request waiting for one is answered and not waited for.
+	subtitles.Close()
 	_ = srv.Shutdown(shutdownCtx)
 }
 

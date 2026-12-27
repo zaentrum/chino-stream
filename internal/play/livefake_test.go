@@ -36,6 +36,9 @@ type fakeWorker struct {
 	ready int // /readyz's status
 	// hangUp closes that many connections without an answer.
 	hangUp int
+	// subSlots are the slots /v1/status says are for subtitle jobs alone; 0:
+	// no such lane, as an older worker says.
+	subSlots int
 }
 
 // workerCall is one call the fake got, decoded.
@@ -98,6 +101,17 @@ func (f *fakeWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ready := f.ready
 		f.mu.Unlock()
 		w.WriteHeader(ready)
+		return
+	}
+	if r.URL.Path == "/v1/status" {
+		f.mu.Lock()
+		slots := f.subSlots
+		f.mu.Unlock()
+		lanes := []map[string]any{{"name": "gpu", "slots": 4}, {"name": "cpu", "slots": 2}}
+		if slots > 0 {
+			lanes = append(lanes, map[string]any{"name": "subtitle", "slots": slots})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ready": true, "lanes": lanes})
 		return
 	}
 	c := workerCall{path: r.URL.Path, auth: r.Header.Get("Authorization"), at: time.Now()}

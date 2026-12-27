@@ -76,8 +76,12 @@ const (
 	livePlayheadDeadline = 12 * time.Second  // a segment a player waits for: room for a retry after a crash
 	liveInitDeadline     = 10 * time.Second  // a rung's init
 	livePrefetchDeadline = 30 * time.Second  // a segment ahead of the play head
-	liveSubtitleDeadline = 120 * time.Second // a subtitle stream, read through the whole file
+	liveSubtitleDeadline = 120 * time.Second // a subtitle stream on a worker without subtitle slots
 	liveGrace            = 2 * time.Second
+	// liveLaneTTL is how long the worker's word on its subtitle slots is
+	// believed; liveLaneRetry how soon it is asked again when it gave none.
+	liveLaneTTL   = 30 * time.Second
+	liveLaneRetry = 5 * time.Second
 	// liveUnreachableRetry is how long after a refused or reset connection (the
 	// service restarting) a call is made once more.
 	liveUnreachableRetry = 200 * time.Millisecond
@@ -96,9 +100,13 @@ type LiveWorker struct {
 	// The deadlines, retry pauses and readiness TTL; fields so tests can
 	// shorten them.
 	playhead, init, prefetch, subtitle time.Duration
+	// subtitleLong is a subtitle job's deadline on a worker with subtitle
+	// slots: the read of a whole file.
+	subtitleLong                       time.Duration
 	grace, unreachableRetry, retryRoom time.Duration
-	readyTTL                           time.Duration
+	readyTTL, laneTTL                  time.Duration
 
+	lane    liveSubtitleLane
 	ready   liveReadiness
 	flights liveFlights
 	shadow  *shadowState
@@ -114,6 +122,8 @@ func NewLiveWorker(base, token string, mode LiveWorkerMode) *LiveWorker {
 		init:             liveInitDeadline,
 		prefetch:         livePrefetchDeadline,
 		subtitle:         liveSubtitleDeadline,
+		subtitleLong:     subtitleFileDeadline,
+		laneTTL:          liveLaneTTL,
 		grace:            liveGrace,
 		unreachableRetry: liveUnreachableRetry,
 		retryRoom:        liveRetryRoom,
@@ -198,10 +208,11 @@ func (lw *LiveWorker) output(ctx context.Context, kind string, req api.Request) 
 	return out, err
 }
 
-// subtitleVTT asks the worker for a text subtitle stream as WebVTT.
-func (lw *LiveWorker) subtitleVTT(ctx context.Context, req api.SubtitleRequest) ([]byte, error) {
+// subtitleVTT asks the worker for a text subtitle stream as WebVTT, within
+// budget.
+func (lw *LiveWorker) subtitleVTT(ctx context.Context, req api.SubtitleRequest, budget time.Duration) ([]byte, error) {
 	var vtt []byte
-	err := lw.retrying(ctx, api.KindSubtitle, "subtitle", api.PriorityPlayhead, lw.subtitle, func(cctx context.Context, remaining time.Duration) error {
+	err := lw.retrying(ctx, api.KindSubtitle, "subtitle", api.PriorityPlayhead, budget, func(cctx context.Context, remaining time.Duration) error {
 		req.DeadlineMs = max(1, int(remaining.Milliseconds()))
 		var err error
 		vtt, err = lw.client.Subtitle(cctx, req)
@@ -304,6 +315,46 @@ func liveError(w http.ResponseWriter, err error, what string) {
 	default:
 		http.Error(w, what+" failed", status)
 	}
+}
+
+// liveSubtitleLane caches what the worker says of its subtitle slots.
+type liveSubtitleLane struct {
+	mu    sync.Mutex
+	until time.Time
+	slots int
+}
+
+// subtitleSlots is the number of slots the worker has for subtitle jobs alone
+// (the lane "subtitle" of its /v1/status): 0 for a worker without them, an
+// older one or one configured so, and for one that does not answer.
+func (lw *LiveWorker) subtitleSlots(ctx context.Context) int {
+	l := &lw.lane
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if time.Now().Before(l.until) {
+		return l.slots
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lw.grace)
+	defer cancel()
+	var st struct {
+		Lanes []struct {
+			Name  string `json:"name"`
+			Slots int    `json:"slots"`
+		} `json:"lanes"`
+	}
+	status, err := lw.client.GetJSON(cctx, "/v1/status", &st)
+	if err != nil || status != http.StatusOK {
+		log.Printf("live worker: no status (status %d, %v)", status, err)
+		l.slots, l.until = 0, time.Now().Add(min(lw.laneTTL, liveLaneRetry))
+		return 0
+	}
+	l.slots, l.until = 0, time.Now().Add(lw.laneTTL)
+	for _, lane := range st.Lanes {
+		if lane.Name == "subtitle" {
+			l.slots = lane.Slots
+		}
+	}
+	return l.slots
 }
 
 // liveReadiness caches the worker's /readyz.

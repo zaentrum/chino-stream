@@ -45,6 +45,9 @@ type Deps struct {
 	LiveWorkerURL   string
 	LiveWorkerToken string
 	LiveWorkerMode  play.LiveWorkerMode
+	// Subtitles are the jobs that make subtitle documents, for the caller to
+	// Close at shutdown (nil: the handler's own).
+	Subtitles *play.SubtitleJobs
 }
 
 func NewRouter(d Deps) (http.Handler, error) {
@@ -100,8 +103,9 @@ func NewRouter(d Deps) (http.Handler, error) {
 		UseNVENC:   d.UseNVENC,
 		// Share the HLS cache root so subtitle .vtt extracts go
 		// through the same disk budget + sweeper as HLS segments.
-		CacheDir: d.HLSCacheDir,
-		Live:     live,
+		CacheDir:  d.HLSCacheDir,
+		Live:      live,
+		Subtitles: d.Subtitles,
 	}
 	hlsH := &play.HLSHandler{
 		Catalog:         d.Catalog,
