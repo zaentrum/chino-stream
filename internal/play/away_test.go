@@ -116,10 +116,14 @@ func TestWithOneRootTheStorageIsCalledDirectly(t *testing.T) {
 	NameRoots(l.root)
 	t.Cleanup(func() { storage.SetRoots(nil) })
 	t.Cleanup(storage.SetLimit(time.Millisecond))
+	real, err := filepath.EvalSymlinks(l.root) // a file whose links were followed
+	if err != nil {
+		t.Fatal(err)
+	}
 	var calls atomic.Int32
 	var slow atomic.Bool
 	t.Cleanup(storage.SetBefore(func(path string) {
-		if strings.HasPrefix(path, l.root) {
+		if strings.HasPrefix(path, l.root) || strings.HasPrefix(path, real) {
 			calls.Add(1)
 			if slow.Load() {
 				time.Sleep(20 * time.Millisecond)
@@ -148,7 +152,7 @@ func TestWithOneRootTheStorageIsCalledDirectly(t *testing.T) {
 		{"v0/seg-99999.m4s", 2, 2},
 		{"info", 6, 3},
 		{"subs/vtt.vtt", 1, 1},
-		{"subs/vtt.ass", 3, 3},
+		{"subs/vtt.ass", 4, 4},
 		{"subs/srt.vtt", 2, 2},
 	} {
 		want := 200
