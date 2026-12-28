@@ -67,6 +67,13 @@ func heldTo(clean string, roots []string, links bool) (file string, ok bool, err
 	if !links {
 		return clean, true, nil
 	}
+	calls := []func(){func() { _, _ = statMedia(clean) }}
+	for _, root := range roots {
+		if underRoot(clean, root) {
+			calls = append(calls, func() { _, _ = followRoot(root) })
+		}
+	}
+	defer ahead(calls...)()
 	real, err := storage.EvalSymlinks(context.Background(), clean)
 	if errors.Is(err, fs.ErrNotExist) {
 		return clean, true, nil

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // A SubRip sidecar is served as WebVTT at its .vtt URL. Every client is given
@@ -40,12 +42,9 @@ func serveSRTAsWebVTT(w http.ResponseWriter, r *http.Request, path string, st os
 		http.Error(w, "subtitle file too large", http.StatusBadGateway)
 		return
 	}
-	src, err := readMedia(path)
-	if answeredAway(w, err) {
-		return
-	}
+	src, err := storage.ReadFile(r.Context(), path)
 	if err != nil {
-		http.Error(w, "subtitle file missing", http.StatusNotFound)
+		mediaError(w, err, "subtitle file missing")
 		return
 	}
 	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")

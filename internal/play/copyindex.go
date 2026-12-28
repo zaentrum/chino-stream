@@ -176,19 +176,25 @@ func (h *HLSHandler) streamIndex(ctx context.Context, src *source) (*streamcopy.
 			b = &indexBuild{done: make(chan struct{})}
 			s.builds[src.file] = b
 			s.mu.Unlock()
-			h.buildStreamIndex(src, st, b)
-			return b.e.ix, b.e.state, b.e.why
-		}
-		s.mu.Unlock()
-		select {
-		case <-b.done:
-			if e := b.e; e.size == st.Size() && e.mtime.Equal(st.ModTime()) {
-				return e.ix, e.state, e.why
+			if storage.Further() == 0 {
+				h.buildStreamIndex(src, st, b)
+				return b.e.ix, b.e.state, b.e.why
 			}
-			// A build of the file before it changed: look again.
-		case <-ctx.Done():
+			// Refused, the request leaves it to be made for the next one.
+			go h.buildStreamIndex(src, st, b)
+		} else {
+			s.mu.Unlock()
+		}
+		switch err := storage.Wait(ctx, src.file, b.done); {
+		case errors.Is(err, storage.ErrAway):
+			return nil, indexFailed, storage.ErrAway.Error()
+		case err != nil:
 			return nil, indexPending, "the request ended while the file was being indexed"
 		}
+		if e := b.e; e.size == st.Size() && e.mtime.Equal(st.ModTime()) {
+			return e.ix, e.state, e.why
+		}
+		// A build of the file before it changed: look again.
 	}
 }
 
@@ -414,9 +420,6 @@ func indexOriginal(path string, st os.FileInfo, probe *Probe) (*streamcopy.Index
 	} else {
 		ix, err = streamcopy.IndexMP4(f, st.Size(), o)
 	}
-	if away := gaveUp(f); away != nil {
-		return nil, away
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -626,7 +629,7 @@ func (h *HLSHandler) runCopyJob(j copyScanJob) {
 	}
 	// One builder for every root: a file of one that does not answer is left
 	// to a later session, so that the queue goes on.
-	if storage.Stalled(j.path) {
+	if storage.Away(j.path) {
 		h.streamIndexes.dropPending(j.path)
 		return
 	}
@@ -641,7 +644,7 @@ func (h *HLSHandler) runCopyJob(j copyScanJob) {
 // keyframes, at copyScanRate, and keeps the index (or why there is none).
 func (h *HLSHandler) scanCopyIndex(j copyScanJob) {
 	t0 := time.Now()
-	st, err := statMedia(j.path)
+	st, err := storage.StatPatiently(j.path)
 	if err != nil || st.Size() != j.size || !st.ModTime().Equal(j.mtime) {
 		h.streamIndexes.dropPending(j.path) // gone or changed: a later session asks anew
 		return
@@ -659,9 +662,6 @@ func (h *HLSHandler) scanCopyIndex(j copyScanJob) {
 	defer f.Close()
 	if err = safeScan(ix, f, j.path); err == nil {
 		err = ix.Check()
-	}
-	if away := gaveUp(f); away != nil {
-		err = away
 	}
 	metrics.CopyIndexDuration.WithLabelValues("scan").Observe(time.Since(t0).Seconds())
 	if err != nil {

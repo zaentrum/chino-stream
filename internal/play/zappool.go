@@ -275,9 +275,9 @@ func warmOneZapItem(h *HLSHandler, itemID string) *zapPoolEntry {
 	if h == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
-	defer cancel()
-	p, mf, answer, err := h.Packages.itemPackageManifest(ctx, itemID, "")
+	// The lookup of the item has a limit of its own, and so has each call of
+	// its storage.
+	p, mf, answer, err := h.Packages.itemPackageManifest(context.Background(), itemID, "")
 	if err != nil || p == nil || mf == nil {
 		return nil
 	}
@@ -308,7 +308,7 @@ func warmOneZapItem(h *HLSHandler, itemID string) *zapPoolEntry {
 	if !warmPackagedFile(masterPath) {
 		return nil
 	}
-	master, err := readPackagedMaster(p)
+	master, err := readPackagedMaster(context.Background(), p)
 	if err != nil {
 		return nil
 	}

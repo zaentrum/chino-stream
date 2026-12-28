@@ -1,6 +1,7 @@
 package play
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -257,6 +258,8 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 			st, statErr = statSource(clean)
 		}
 		switch {
+		case unheard(statErr) != nil:
+			return nil, statErr
 		case storageError(statErr):
 			// Neither a missing file nor one outside the root (a link that
 			// cannot be followed looks like that): a passing failure of the
@@ -313,7 +316,7 @@ func (h *HLSHandler) requestSource(r *http.Request) (src *source, err error) {
 		src, err = h.resolveSource(r.Context(), itemID, bearerFrom(r), r.URL.Query().Get("v"))
 	}
 	if err == nil {
-		src.sizedByMaster(capsOf(r))
+		err = src.sizedByMaster(r.Context(), capsOf(r))
 	}
 	return src, err
 }
@@ -332,8 +335,8 @@ func (h *HLSHandler) extraSource(ctx context.Context, itemID, extraID string) (*
 	if p == nil {
 		return nil, errExtraNotFound
 	}
-	mf, err := readPkgManifest(p)
-	if errors.Is(err, storage.ErrAway) {
+	mf, err := readPkgManifest(ctx, p)
+	if unheard(err) != nil {
 		return nil, err
 	}
 	if err != nil || len(mf.Renditions.Video) == 0 {
@@ -559,19 +562,24 @@ func (h *HLSHandler) warmTranscode(src *source, ql Quality, maxHeight int, start
 // manifest, when the client can play it (packagedPlayableBy); nil when the
 // item has no package to serve (none, or one not complete), one the client
 // decodes none of, or katalog-api cannot say (logged) — then the item plays
-// on the fly.
-func (h *HLSHandler) playablePackage(r *http.Request, caps Caps) (*pkgDir, *pkgmanifest.Manifest) {
+// on the fly. away is set when the package was not heard (unheard): then the
+// item does not play on the fly instead.
+func (h *HLSHandler) playablePackage(r *http.Request, caps Caps) (p *pkgDir, mf *pkgmanifest.Manifest, away error) {
 	itemID := chi.URLParam(r, "itemId")
 	p, mf, _, err := h.Packages.itemPackageManifest(r.Context(), itemID, r.URL.Query().Get("v"))
+	if unheard(err) != nil {
+		return nil, nil, err
+	}
 	if err != nil && !errors.Is(err, catalog.ErrNotFound) {
 		log.Printf("resolve %s: %v — on the fly", itemID, err)
 	}
 	// A manifest that cannot be read (mf nil) is served as packaged
 	// (packagedPlayableBy).
-	if p == nil || !packagedPlayableBy(mf, caps.of(p, mf)) {
-		return nil, nil
+	caps = caps.of(r.Context(), p, mf)
+	if caps.away != nil || p == nil || !packagedPlayableBy(mf, caps) {
+		return nil, nil, caps.away
 	}
-	return p, mf
+	return p, mf, nil
 }
 
 // Master returns the master playlist. Two source-of-truth modes:
@@ -604,7 +612,12 @@ func (h *HLSHandler) Master(w http.ResponseWriter, r *http.Request) {
 	// that case and fall through to the on-demand transcode path,
 	// which produces libx264 from the source file.
 	caps := capsOf(r)
-	if p, mf := h.playablePackage(r, caps); p != nil {
+	p, mf, away := h.playablePackage(r, caps)
+	if away != nil {
+		sourceError(w, away)
+		return
+	}
+	if p != nil {
 		h.servePackagedMaster(w, r, p, mf)
 		return
 	}
@@ -621,7 +634,10 @@ func (h *HLSHandler) Master(w http.ResponseWriter, r *http.Request) {
 // at. A package's master pins the session to the version read (pinnedQuery),
 // as a packaged master does.
 func (h *HLSHandler) serveOnTheFlyMaster(w http.ResponseWriter, r *http.Request, src *source, caps Caps) {
-	src.sizedByMaster(caps)
+	if err := src.sizedByMaster(r.Context(), caps); err != nil {
+		sourceError(w, err)
+		return
+	}
 	if !encodesWithin(w, r, src) {
 		return
 	}
@@ -665,6 +681,10 @@ func (h *HLSHandler) serveOnTheFlyMaster(w http.ResponseWriter, r *http.Request,
 	// for a q below high (the quality switcher only makes sense when we're
 	// actually encoding). A package is never stream-copied.
 	plan := h.planOnTheFly(r.Context(), src, caps, qParam)
+	if plan.away != nil {
+		sourceError(w, plan.away)
+		return
+	}
 	if plan.fallback != "" {
 		metrics.CopyFallbacks.WithLabelValues(plan.fallback).Inc()
 	}
@@ -676,7 +696,11 @@ func (h *HLSHandler) serveOnTheFlyMaster(w http.ResponseWriter, r *http.Request,
 	// With LIVE_WORKER_MODE on a new session goes to the live pipeline
 	// (liveSession), and its URIs carry lw=1, which pins every request of it
 	// there (liveworker.go); else to ffmpeg, as before, without lw.
-	useCopy, live := h.liveSession(r.Context(), src, useCopy)
+	useCopy, live, err := h.liveSession(r.Context(), src, useCopy)
+	if err != nil {
+		sourceError(w, err)
+		return
+	}
 	q := r.URL.RawQuery
 	if src.fromPackage() {
 		q = pinnedQuery(q, src.pkg.versionID)
@@ -753,13 +777,19 @@ func (h *HLSHandler) serveOnTheFlyMaster(w http.ResponseWriter, r *http.Request,
 		line := fallbackStreamInf(probe, ql, 0, true, live, "")
 		// An MP4's copy has the file's own sample entry in its init: the
 		// variant names that one (hev1 is not hvc1, High is not every level).
-		if ix := sourceCopyIndex(src); ix != nil && ix.codec != "" {
+		ix, err := sourceCopyIndex(src)
+		if ix != nil && ix.codec != "" {
 			line = withVideoCodec(line, ix.codec)
 		}
 		sb.WriteString(line + "\n")
 		// The copy's URIs name the original they are of (copySource).
 		copyQuery := q
-		if _, stamp, err := copyNamespace(src.file); err == nil {
+		_, stamp, serr := copyNamespace(src.file)
+		if away := cmp.Or(err, unheard(serr)); away != nil {
+			sourceError(w, away)
+			return
+		}
+		if serr == nil {
 			if copyQuery == "" {
 				copyQuery = "?o=" + stamp
 			} else {
@@ -865,7 +895,12 @@ func (h *HLSHandler) Prewarm(w http.ResponseWriter, r *http.Request) {
 			tSec = n
 		}
 	}
-	if p, mf := h.playablePackage(r, caps); p != nil {
+	p, mf, away := h.playablePackage(r, caps)
+	if away != nil {
+		sourceError(w, away)
+		return
+	}
+	if p != nil {
 		// Fire-and-forget background warm: prime the NFS client, OS
 		// page cache and packagedCache so the real playlist/init/seg
 		// fetches that follow are hot — for the variant this client
@@ -887,6 +922,10 @@ func (h *HLSHandler) Prewarm(w http.ResponseWriter, r *http.Request) {
 	ql := ResolveQuality(qParam)
 	// The plan the master will serve the session (serveOnTheFlyMaster).
 	plan := h.planOnTheFly(r.Context(), src, caps, qParam)
+	if plan.away != nil {
+		sourceError(w, plan.away)
+		return
+	}
 	if plan.mode == "remux" {
 		live := h.copyLive(r.Context(), plan)
 		group, _ := copyRenditions(src.probe, plan.ix, plan.audio, caps, live)
@@ -897,7 +936,11 @@ func (h *HLSHandler) Prewarm(w http.ResponseWriter, r *http.Request) {
 	}
 	useCopy := plan.mode == "passthrough"
 	// The pipeline the master will send the session to (liveSession).
-	useCopy, live := h.liveSession(r.Context(), src, useCopy)
+	useCopy, live, err := h.liveSession(r.Context(), src, useCopy)
+	if err != nil {
+		sourceError(w, err)
+		return
+	}
 	if useCopy {
 		goWarm(func() { h.warmCopy(src, live) })
 	} else {
@@ -1618,24 +1661,15 @@ func init() {
 // smaller warmFFmpegSlots pool so real-request transcodes never wait
 // behind best-effort warms.
 //
-// With several media roots the runs that read one of them (input) take all of
-// a pool but one, so that a root that hangs does not fill it (storage.Share).
+// Every media root beside the first adds a place to a pool, and the runs that
+// read one root (input) hold at most as many as the pool has
+// (storage.Place).
 func acquireFFmpegSlot(ctx context.Context, input string) (release func(), err error) {
 	pool, name := ffmpegSlots, "ffmpeg"
 	if isWarmContext(ctx) {
 		pool, name = warmFFmpegSlots, "warm ffmpeg"
 	}
-	unshare, err := storage.Share(ctx, name, cap(pool), input)
-	if err != nil {
-		return func() {}, err
-	}
-	select {
-	case pool <- struct{}{}:
-		return func() { <-pool; unshare() }, nil
-	case <-ctx.Done():
-		unshare()
-		return func() {}, ctx.Err()
-	}
+	return storage.Place(ctx, name, pool, input)
 }
 
 // inputOf is the file ffmpeg's arguments name as its input (-i), of a concat:
@@ -1683,8 +1717,7 @@ func (h *HLSHandler) runFFmpegHeard(ctx context.Context, args []string, label st
 	// while the reader may still be draining — losing the last lines,
 	// which are the ones that matter).
 	cmd.Stderr = io.MultiWriter(said, stderrLog(label), tail)
-	// A run whose input's root stops answering is ended (storage.Watch).
-	if err := storage.Run(ctx, cmd, input); err != nil {
+	if err := storage.Run(ctx, cmd, input, nil); err != nil {
 		// A run the storage failed a read of is that failure, however it
 		// ended (cutshort.go).
 		if serr := said.err(); serr != nil {

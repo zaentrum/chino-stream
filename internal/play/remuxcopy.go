@@ -2,6 +2,7 @@ package play
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/Eyevinn/mp4ff/mp4"
 
+	"github.com/zaentrum/chino-stream/internal/storage"
 	"github.com/zaentrum/chino-stream/internal/streamcopy"
 )
 
@@ -164,6 +166,15 @@ func loadCopyIndex(path string, durationMs, originNs int64) (*copyIndex, error) 
 	if ix := cachedCopyIndex(path, st); ix != nil {
 		return ix, ix.err
 	}
+	// It takes many reads, and goes on when who asked for it is refused.
+	return storage.Once(context.Background(), path, "copy index "+path, func(context.Context) (*copyIndex, error) {
+		return makeCopyIndex(path, st, durationMs, originNs)
+	})
+}
+
+// makeCopyIndex is loadCopyIndex of the file st describes, which was not
+// cached.
+func makeCopyIndex(path string, st os.FileInfo, durationMs, originNs int64) (*copyIndex, error) {
 	mu, _ := copyIndexes.lock.LoadOrStore(path, &sync.Mutex{})
 	mu.(*sync.Mutex).Lock()
 	defer mu.(*sync.Mutex).Unlock()
@@ -207,21 +218,18 @@ func cachedCopyIndex(path string, st os.FileInfo) *copyIndex {
 }
 
 // sourceCopyIndex is the Go remux's index of the original of src, nil when
-// there is none: not an ISO media file, or one mp4ff cannot index.
-func sourceCopyIndex(src *source) *copyIndex {
+// there is none: not an ISO media file, or one mp4ff cannot index. An error is
+// an original not heard (unheard).
+func sourceCopyIndex(src *source) (*copyIndex, error) {
 	if src.fromPackage() || src.probe == nil || !isoBMFF(src.probe.Container) {
-		return nil
+		return nil, nil
 	}
 	ix, err := loadCopyIndex(src.file, src.probe.DurationMs, src.probe.StartTimeNs)
 	if err != nil || len(ix.plan.Segments) == 0 {
-		return nil
+		return nil, unheard(err)
 	}
-	return ix
+	return ix, nil
 }
-
-// copyRemuxable says whether the original of src is stream-copied in Go: an
-// ISO media file mp4ff indexes, with a plan.
-func copyRemuxable(src *source) bool { return sourceCopyIndex(src) != nil }
 
 // buildCopyIndex indexes the original at path.
 func buildCopyIndex(path string, durationMs, originNs int64) (*copyIndex, error) {
@@ -393,9 +401,6 @@ func readCopyTracks(path string, originNs int64) (*copyIndex, *mp4.MoovBox, erro
 		return nil, nil, err
 	}
 	mf, err := mp4.DecodeFile(f, mp4.WithDecodeMode(mp4.DecModeLazyMdat))
-	if away := gaveUp(f); away != nil {
-		return nil, nil, away
-	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("mp4 decode: %w", err)
 	}

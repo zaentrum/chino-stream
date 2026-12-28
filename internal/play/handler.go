@@ -1,6 +1,7 @@
 package play
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -174,12 +175,9 @@ func (h *Handler) SidecarSubtitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "subtitle path outside allowed roots", http.StatusForbidden)
 		return
 	}
-	st, err := statMedia(clean)
-	if answeredAway(w, err) {
-		return
-	}
+	st, err := storage.Stat(r.Context(), clean)
 	if err != nil {
-		http.Error(w, "subtitle file missing", http.StatusNotFound)
+		mediaError(w, err, "subtitle file missing")
 		return
 	}
 	mime, known := sidecarSubtitleMIME[a.Format]
@@ -305,32 +303,30 @@ func (h *Handler) Font(w http.ResponseWriter, r *http.Request) {
 // is answered 304 by.
 func (h *Handler) servePackageFile(w http.ResponseWriter, r *http.Request, itemID, path, sub, ctype, cache string) {
 	real, err := h.packageFile(r.Context(), itemID, path, sub)
+	var ofFile *fs.PathError
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		http.Error(w, "file missing", http.StatusNotFound)
-		return
 	case errors.Is(err, errOutsidePackage):
 		http.Error(w, "the file is no file of its title's package", http.StatusForbidden)
 		return
-	case errors.Is(err, storage.ErrAway):
-		storageAway(w)
+	case errors.As(err, &ofFile):
+		mediaError(w, err, "file missing")
 		return
 	case err != nil:
 		http.Error(w, "catalog: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	st, err := statMedia(real)
-	if answeredAway(w, err) {
-		return
+	st, err := storage.Stat(r.Context(), real)
+	if err == nil && !st.Mode().IsRegular() {
+		err = fs.ErrNotExist
 	}
-	if err != nil || !st.Mode().IsRegular() {
-		http.Error(w, "file missing", http.StatusNotFound)
+	if err != nil {
+		mediaError(w, err, "file missing")
 		return
 	}
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", cache)
-	w.Header().Set("ETag", fmt.Sprintf(`"%x-%x"`, st.Size(), st.ModTime().UnixNano()))
+	w.Header().Set("ETag", fileTag(st.Size(), st.ModTime()))
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Last-Modified", st.ModTime().UTC().Format(http.TimeFormat))
 	serveMediaFile(w, r, real, st)
@@ -372,7 +368,7 @@ func (h *Handler) packageFile(ctx context.Context, itemID, path, sub string) (st
 		}
 		for _, ref := range refs {
 			dir, err := storage.EvalSymlinks(ctx, filepath.Join(ref.Dir, sub))
-			if errors.Is(err, storage.ErrAway) {
+			if unheard(err) != nil {
 				return "", err
 			}
 			if err == nil && underRoot(real, dir) {
@@ -578,20 +574,18 @@ const maxPackageSubtitle = 16 << 20
 // shifted in Go (webvtt.go).
 func (h *Handler) serveShiftedSubtitle(w http.ResponseWriter, r *http.Request, path, label string) {
 	startSec := subtitleStart(r)
-	st, err := statMedia(path)
-	if answeredAway(w, err) {
-		return
-	}
+	st, err := storage.Stat(r.Context(), path)
 	if err != nil {
-		http.Error(w, "subtitle file missing", http.StatusNotFound)
+		mediaError(w, err, "subtitle file missing")
 		return
 	}
 	if st.Size() > maxPackageSubtitle {
 		http.Error(w, "subtitle file too large", http.StatusBadGateway)
 		return
 	}
-	doc, err := readMedia(path)
-	if answeredAway(w, err) {
+	doc, err := storage.ReadFile(r.Context(), path)
+	if unheard(err) != nil {
+		mediaError(w, err, "subtitle file missing")
 		return
 	}
 	if err == nil {
@@ -632,7 +626,7 @@ func (h *Handler) serveSubtitleExtract(w http.ResponseWriter, r *http.Request, s
 	if h.CacheDir == "" {
 		w.WriteHeader(http.StatusOK)
 		cmd := BuildEmbeddedSubtitleFFmpeg(r.Context(), h.FFmpegBin, clean, idx, startSec)
-		if err := PipeFFmpegTo(cmd, w, label); err != nil {
+		if err := PipeFFmpegTo(r.Context(), cmd, w, label); err != nil {
 			log.Printf("subtitle extract %s: %v", label, err)
 		}
 		return
@@ -694,7 +688,7 @@ func extractSubtitle(ctx context.Context, ffmpegBin, src string, idx, startSec i
 	}
 	tmpName := tmp.Name()
 	cmd := BuildEmbeddedSubtitleFFmpeg(ctx, ffmpegBin, src, idx, startSec)
-	if err := PipeFFmpegTo(cmd, tmp, label); err != nil {
+	if err := PipeFFmpegTo(ctx, cmd, tmp, label); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return err
@@ -734,7 +728,12 @@ func (h *Handler) noOriginal(w http.ResponseWriter, r *http.Request, itemID stri
 // not be looked at (err). Gone from the storage: from its package (noOriginal),
 // else 404. The storage failing: from a package that can be read, else 502 as
 // for any failed read (sourceError) — a 404 would say the title was removed.
+// Not heard (unheard): nothing is known of it, and nothing else is served.
 func (h *Handler) unreadableOriginal(w http.ResponseWriter, r *http.Request, itemID string, err error, serve func(*source)) {
+	if unheard(err) != nil {
+		sourceError(w, err)
+		return
+	}
 	if storageError(err) {
 		src, _, away := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
 		if src != nil {
@@ -817,11 +816,15 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	// a black frame at 00:00.
 	infoCaps := capsOf(r)
 	p, mf, answer, err := h.Packages.itemPackageManifest(r.Context(), itemID, "")
+	infoCaps = infoCaps.of(r.Context(), p, mf)
+	if away := cmp.Or(unheard(err), infoCaps.away); away != nil {
+		packagedError(w, away)
+		return
+	}
 	if p != nil {
-		infoCaps = infoCaps.of(p, mf)
 		if packagedPlayableBy(mf, infoCaps) {
 			if mf != nil {
-				writePackagedInfo(w, p, mf, infoCaps, r.URL.Query().Get("q"), answer.PictureArea, answer.OriginalLanguage)
+				writePackagedInfo(w, r, p, mf, infoCaps, r.URL.Query().Get("q"), answer.PictureArea, answer.OriginalLanguage)
 				return
 			}
 			// Manifest unreadable — fall through to the source-side probe
@@ -896,7 +899,16 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	// Asked for a lower rung, the client has the ladder listed: q=high is
 	// "Original" where it plays the original as it is, as its master names
 	// it - the stream copy a client steps down from and back up to.
-	highOriginal := q != "" && q != "high" && planner.playsOriginal(src, planner.planOnTheFly(r.Context(), src, infoCaps, "high"))
+	highOriginal := false
+	if away := plan.away; away == nil && q != "" && q != "high" {
+		high := planner.planOnTheFly(r.Context(), src, infoCaps, "high")
+		highOriginal, err = planner.playsOriginal(src, high)
+		plan.away = cmp.Or(high.away, err)
+	}
+	if plan.away != nil {
+		sourceError(w, plan.away)
+		return
+	}
 	planner.writeSourceInfo(w, filepath.Base(filepath.Clean(path)), &probe, plan.mode, plan.reason, nil, infoCaps.MaxVideoHeight(), highOriginal, area, original)
 }
 

@@ -294,7 +294,7 @@ func (r *Resolver) itemPackage(ctx context.Context, itemID, pin string, gate boo
 	if err != nil {
 		return nil, a, err
 	}
-	if p, err := r.choose(a, pin, gate); p != nil || err != nil || !hasPackage(a) {
+	if p, err := r.choose(ctx, a, pin, gate); p != nil || err != nil || !hasPackage(a) {
 		return p, a, err
 	}
 	// The answer names a package none of whose folders may be served: one
@@ -303,7 +303,7 @@ func (r *Resolver) itemPackage(ctx context.Context, itemID, pin string, gate boo
 	if again, err := r.item(ctx, itemID, true); err == nil {
 		a = again
 	}
-	p, err := r.choose(a, pin, gate)
+	p, err := r.choose(ctx, a, pin, gate)
 	return p, a, err
 }
 
@@ -315,14 +315,14 @@ func (r *Resolver) itemPackageAgain(ctx context.Context, itemID, pin string, gat
 	if err != nil {
 		return nil, a, err
 	}
-	p, err := r.choose(a, pin, gate)
+	p, err := r.choose(ctx, a, pin, gate)
 	return p, a, err
 }
 
-// choose picks the package to serve of answer a (see itemPackage). err is
-// storage.ErrAway where the root of a folder it asks did not answer: no other
-// version is served for that one then.
-func (r *Resolver) choose(a catalog.Playback, pin string, gate bool) (*pkgDir, error) {
+// choose picks the package to serve of answer a (see itemPackage). err is set
+// where a folder it asks was not heard (unheard): no other version is served
+// for that one then.
+func (r *Resolver) choose(ctx context.Context, a catalog.Playback, pin string, gate bool) (*pkgDir, error) {
 	if pin != "" {
 		refs := a.Previous
 		if a.Package != nil {
@@ -332,18 +332,18 @@ func (r *Resolver) choose(a catalog.Playback, pin string, gate bool) (*pkgDir, e
 			if ref.VersionID != pin {
 				continue
 			}
-			if ok, err := r.ready(ref, gate); ok || err != nil {
+			if ok, err := r.ready(ctx, ref, gate); ok || err != nil {
 				return servedFrom(ref, err)
 			}
 		}
 	}
 	if a.Package != nil {
-		if ok, err := r.ready(*a.Package, gate); ok || err != nil {
+		if ok, err := r.ready(ctx, *a.Package, gate); ok || err != nil {
 			return servedFrom(*a.Package, err)
 		}
 	}
 	if len(a.Previous) > 0 {
-		if ok, err := r.ready(a.Previous[0], gate); ok || err != nil {
+		if ok, err := r.ready(ctx, a.Previous[0], gate); ok || err != nil {
 			return servedFrom(a.Previous[0], err)
 		}
 	}
@@ -368,9 +368,8 @@ func hasPackage(a catalog.Playback) bool {
 // ready reports whether the package ref may be served: a library version
 // once its .complete marker is visible (remembered, the folder never
 // changes); a package from before the library when gate is off, else while
-// its .complete is there. err is storage.ErrAway where that cannot be asked:
-// its root does not answer.
-func (r *Resolver) ready(ref catalog.PackageRef, gate bool) (bool, error) {
+// its .complete is there. err is set where that was not heard (unheard).
+func (r *Resolver) ready(ctx context.Context, ref catalog.PackageRef, gate bool) (bool, error) {
 	if ref.Dir == "" {
 		return false, nil
 	}
@@ -383,8 +382,11 @@ func (r *Resolver) ready(ref catalog.PackageRef, gate bool) (bool, error) {
 			return true, nil
 		}
 	}
-	st, err := statMedia(filepath.Join(p.dir, ".complete"))
-	if errors.Is(err, storage.ErrAway) {
+	if gate {
+		defer ahead(aheadRecord(p)...)()
+	}
+	st, err := storage.Stat(ctx, filepath.Join(p.dir, ".complete"))
+	if unheard(err) != nil {
 		return false, err
 	}
 	if err != nil || st.IsDir() {

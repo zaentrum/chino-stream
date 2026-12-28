@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -78,6 +79,9 @@ type Caps struct {
 	// left. Both set by of, neither without a limit.
 	over        map[string]bool
 	nothingLeft bool
+	// away is why that is not known, also set by of: the master's storage did
+	// not answer (unheard). The request is answered with it.
+	away error
 }
 
 // MaxVideoHeight returns the tallest frame height the device can HW-
@@ -399,8 +403,14 @@ func RunFFprobe(ctx context.Context, ffprobeBin, path string) (Probe, error) {
 	var stderr strings.Builder
 	said := &toolMessages{}
 	cmd.Stdout, cmd.Stderr = &stdout, io.MultiWriter(said, &stderr)
-	err := storage.Run(ctx, cmd, path)
+	err := storage.Run(ctx, cmd, path, nil)
 	out := stdout.Bytes()
+	// The server's own reads of the file: who waits for the probe is refused
+	// while one is late (storage.Once).
+	look := func(read func(path string) error) error {
+		_, err := storage.Once(context.Background(), path, "", func(context.Context) (struct{}, error) { return struct{}{}, read(path) })
+		return err
+	}
 	if err != nil {
 		// A storage that failed the read is a passing failure, whatever
 		// else ffprobe made of it (cutshort.go).
@@ -410,7 +420,7 @@ func RunFFprobe(ctx context.Context, ffprobeBin, path string) (Probe, error) {
 			// its end, it cannot read it says "moov atom not found". The
 			// server's own read of that end tells. Not after a run that
 			// hung until it was killed: the read could hang as well.
-			serr = tailReadable(path)
+			serr = look(tailReadable)
 		}
 		if serr != nil {
 			return Probe{}, fmt.Errorf("ffprobe: %w: %w", err, serr)
@@ -423,10 +433,10 @@ func RunFFprobe(ctx context.Context, ffprobeBin, path string) (Probe, error) {
 	// not refuse the title, so it plays by this probe, which is not kept.
 	unkept := said.err()
 	if unkept == nil {
-		unkept = endReadable(path)
+		unkept = look(endReadable)
 	}
 	if unkept != nil {
-		if !durationFromEnd(path) {
+		if !durationFromEnd(path) || errors.Is(unkept, storage.ErrAway) {
 			return Probe{}, fmt.Errorf("ffprobe: %w", unkept)
 		}
 		log.Printf("ffprobe %s: %v — played by this probe, not kept", filepath.Base(path), unkept)

@@ -552,20 +552,23 @@ func countRemux(kind string, err error) {
 // worker while the worker is ready. An original mp4ff cannot read takes the
 // transcode ladder (remux), as Matroska always has. Not ready, the session
 // goes to ffmpeg as before, and the fallback is counted. useCopy is what the
-// codecs and the client say (Master); streamCopy is what the session gets.
-func (h *HLSHandler) liveSession(ctx context.Context, src *source, useCopy bool) (streamCopy, live bool) {
+// codecs and the client say (Master); streamCopy is what the session gets. An
+// error is an original not heard (unheard).
+func (h *HLSHandler) liveSession(ctx context.Context, src *source, useCopy bool) (streamCopy, live bool, err error) {
 	if !h.Live.On() {
-		return useCopy, false
+		return useCopy, false, nil
 	}
-	if useCopy && copyRemuxable(src) {
-		return true, true
+	if useCopy {
+		if ix, err := sourceCopyIndex(src); ix != nil || err != nil {
+			return true, true, err
+		}
 	}
 	if h.Live.Ready(ctx) {
-		return false, true
+		return false, true, nil
 	}
 	metrics.LiveWorkerFallbacks.WithLabelValues("unready").Inc()
 	log.Printf("live worker not ready: %s plays on ffmpeg", src.label())
-	return useCopy, false
+	return useCopy, false, nil
 }
 
 // playsOriginal reports whether a session of src that plan plays (a plan of
@@ -573,15 +576,17 @@ func (h *HLSHandler) liveSession(ctx context.Context, src *source, useCopy bool)
 // "Original": the stream copy of a remux plan (serveCopyMaster) always, the
 // muxed one of passthrough unless the live worker takes the session and
 // cannot copy the file (liveSession) - taken as so whenever the worker is
-// on, as /play/info names the ladder for it then.
-func (h *HLSHandler) playsOriginal(src *source, plan onTheFlyPlan) bool {
-	switch plan.mode {
-	case "remux":
-		return true
-	case "passthrough":
-		return !h.Live.On() || copyRemuxable(src)
+// on, as /play/info names the ladder for it then. An error is an original not
+// heard (unheard).
+func (h *HLSHandler) playsOriginal(src *source, plan onTheFlyPlan) (bool, error) {
+	switch {
+	case plan.mode == "remux", plan.mode == "passthrough" && !h.Live.On():
+		return true, nil
+	case plan.mode == "passthrough":
+		ix, err := sourceCopyIndex(src)
+		return ix != nil, err
 	}
-	return false
+	return false, nil
 }
 
 // warmLive warms the start of a live session off the request path: the

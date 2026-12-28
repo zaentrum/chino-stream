@@ -1,6 +1,7 @@
 package play
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log"
@@ -99,7 +100,7 @@ func (h *HLSHandler) extraPackage(ctx context.Context, itemID, extraID string, f
 		return nil, nil
 	}
 	ref := catalog.PackageRef{Dir: x.Dir, Record: x.Record}
-	if ok, err := h.Packages.ready(ref, true); !ok {
+	if ok, err := h.Packages.ready(ctx, ref, true); !ok {
 		return nil, err
 	}
 	return pkgDirOf(ref), nil
@@ -109,12 +110,12 @@ func (h *HLSHandler) extraPackage(ctx context.Context, itemID, extraID string, f
 // retry to serve it with should it be missing there (packagedFile); "" when
 // that extra is not one to serve (extraPackage), which it has answered 404,
 // or 502 when katalog-api could not say.
-func (h *HLSHandler) extraFile(w http.ResponseWriter, r *http.Request, rel ...string) (string, func() string) {
+func (h *HLSHandler) extraFile(w http.ResponseWriter, r *http.Request, rel ...string) (string, func() (string, error)) {
 	p := h.servedExtra(w, r)
 	if p == nil {
 		return "", nil
 	}
-	if tall, err := tallFile(p, capsOf(r), rel); err != nil {
+	if tall, err := tallFile(r.Context(), p, capsOf(r), rel); err != nil {
 		packagedError(w, err)
 		return "", nil
 	} else if tall {
@@ -140,17 +141,17 @@ func (h *HLSHandler) servedExtra(w http.ResponseWriter, r *http.Request) *pkgDir
 
 // extraRetry is the file rel of the extra's package p and the retry to serve
 // it with should it be missing: the extra resolved once more.
-func (h *HLSHandler) extraRetry(r *http.Request, p *pkgDir, rel ...string) (string, func() string) {
-	return p.path(rel...), func() string {
+func (h *HLSHandler) extraRetry(r *http.Request, p *pkgDir, rel ...string) (string, func() (string, error)) {
+	return p.path(rel...), func() (string, error) {
 		h.Packages.forgetComplete(p.dir)
 		again, err := h.extraPackage(r.Context(), chi.URLParam(r, "itemId"), chi.URLParam(r, "extraId"), true)
 		if err != nil || again == nil || again.dir == p.dir {
-			return ""
+			return "", unheard(err)
 		}
-		if tall, err := tallFile(again, capsOf(r), rel); tall || err != nil {
-			return ""
+		if tall, err := tallFile(r.Context(), again, capsOf(r), rel); tall || err != nil {
+			return "", err
 		}
-		return again.path(rel...)
+		return again.path(rel...), nil
 	}
 }
 
@@ -164,11 +165,15 @@ func (h *HLSHandler) ExtraMaster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caps := capsOf(r)
-	mf, err := readPkgManifest(p)
+	mf, err := readPkgManifest(r.Context(), p)
 	if err != nil {
 		mf = nil
 	}
-	caps = caps.of(p, mf)
+	caps = caps.of(r.Context(), p, mf)
+	if away := cmp.Or(unheard(err), caps.away); away != nil {
+		packagedError(w, away)
+		return
+	}
 	if mf != nil && len(mf.Renditions.Video) > 0 && !packagedPlayableBy(mf, caps) {
 		probe := packageProbe(mf)
 		src := &source{key: sourceKey("extra/"+chi.URLParam(r, "extraId"), p), pkg: p, mf: mf, probe: &probe}
@@ -201,21 +206,25 @@ func (h *HLSHandler) ExtraInfo(w http.ResponseWriter, r *http.Request) {
 		area = x.PictureArea
 	}
 	caps := capsOf(r)
-	mf, err := readPkgManifest(p)
+	mf, err := readPkgManifest(r.Context(), p)
 	if err != nil {
 		// Its master is served as packaged then, and so it is described:
 		// by the master alone.
 		log.Printf("extra %s: its record cannot be read: %v", extraID, err)
 		mf = &pkgmanifest.Manifest{}
 	}
-	caps = caps.of(p, mf)
+	caps = caps.of(r.Context(), p, mf)
+	if away := cmp.Or(unheard(err), caps.away); away != nil {
+		packagedError(w, away)
+		return
+	}
 	if len(mf.Renditions.Video) > 0 && !packagedPlayableBy(mf, caps) {
 		probe := packageProbe(mf)
 		src := &source{key: sourceKey("extra/"+extraID, p), pkg: p, mf: mf, probe: &probe}
 		h.writePackageSourceInfo(w, r, src, caps, area, "")
 		return
 	}
-	writePackagedInfo(w, p, mf, caps, r.URL.Query().Get("q"), area, "")
+	writePackagedInfo(w, r, p, mf, caps, r.URL.Query().Get("q"), area, "")
 }
 
 // ExtraRenditionPlaylist serves the media playlist of an extra's video,

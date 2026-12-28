@@ -43,6 +43,9 @@ type onTheFlyPlan struct {
 	// fallback is why a session whose video the client decodes as it is
 	// takes the encode path ("index", "plan"), "" for none.
 	fallback string
+	// away is why there is no plan: the original was not heard (unheard). The
+	// request is answered with it (sourceError).
+	away error
 }
 
 // converts says whether a stream copy session converts any audio track.
@@ -89,6 +92,8 @@ func (h *HLSHandler) planOnTheFly(ctx context.Context, src *source, caps Caps, q
 			switch {
 			case err == nil:
 				return onTheFlyPlan{mode: "passthrough", reason: "The video and the audio play as they are in the file."}
+			case unheard(err) != nil:
+				return onTheFlyPlan{away: err}
 			case errors.Is(err, errCopyRefused) || transientCopyError(err):
 				return onTheFlyPlan{mode: "transcode", reason: encodeReason("the file could not be played as it is", audio), fallback: "plan"}
 			}
@@ -98,7 +103,11 @@ func (h *HLSHandler) planOnTheFly(ctx context.Context, src *source, caps Caps, q
 			// The live pipeline stream-copies what mp4ff reads only.
 			return onTheFlyPlan{mode: "transcode", reason: encodeReason(formatWhy(p.Container), audio)}
 		}
-		switch h.passPlanState(src) {
+		state, err := h.passPlanState(src)
+		if err != nil {
+			return onTheFlyPlan{away: err}
+		}
+		switch state {
 		case planReady:
 			return onTheFlyPlan{mode: "passthrough", reason: "The video and the audio play as they are in the file."}
 		case planFailed:
@@ -110,8 +119,10 @@ func (h *HLSHandler) planOnTheFly(ctx context.Context, src *source, caps Caps, q
 	if !isMatroska(p.Container) && !isoBMFF(p.Container) {
 		return onTheFlyPlan{mode: "transcode", reason: encodeReason(formatWhy(p.Container), audio)}
 	}
-	ix, state, _ := h.streamIndex(ctx, src)
+	ix, state, why := h.streamIndex(ctx, src)
 	switch {
+	case why == storage.ErrAway.Error():
+		return onTheFlyPlan{away: storage.ErrAway}
 	case state == indexPending:
 		return onTheFlyPlan{mode: "transcode", reason: encodeReason(readThroughWhy, audio), fallback: "index"}
 	case state == indexFailed || len(ix.Audio) != len(p.AudioTracks):
@@ -183,34 +194,35 @@ const (
 // passPlanState is the state of the muxed stream copy's plan of src: in the
 // item's cache, else kept with the persisted indexes (copy-index/, which the
 // cache's sweep leaves alone: put back in the item's cache then), else
-// failed, for a while or until the file changes.
-func (h *HLSHandler) passPlanState(src *source) int {
+// failed, for a while or until the file changes. An error is an original not
+// heard (unheard).
+func (h *HLSHandler) passPlanState(src *source) (int, error) {
 	st, err := statMedia(src.file)
 	if err != nil {
-		return planNone
+		return planNone, unheard(err)
 	}
 	planPath := h.cachePath(src.key, "copy-"+copyPipelineVersion+"-"+copyStamp(st), "plan")
 	if statOK(planPath) {
-		return planReady
+		return planReady, nil
 	}
 	if until, ok := h.passPlanFails.Load(src.file + "|" + copyStamp(st)); ok && time.Now().Before(until.(time.Time)) {
-		return planFailed
+		return planFailed, nil
 	}
 	dir := h.indexDir()
 	if dir == "" {
-		return planNone
+		return planNone, nil
 	}
 	p, ok := readPersistedPlan(dir, src.file, st)
 	switch {
 	case !ok:
-		return planNone
+		return planNone, nil
 	case p.Failed != "":
-		return planFailed
+		return planFailed, nil
 	}
 	if b, err := json.Marshal(p.Plan); err != nil || writeFileAtomic(planPath, b) != nil {
-		return planNone
+		return planNone, nil
 	}
-	return planReady
+	return planReady, nil
 }
 
 // passPlanRetry is how long a muxed stream copy's plan that could not be made
@@ -822,25 +834,26 @@ func (c *copyTries) refused(key string) bool {
 
 // copyMake is a copy segment being made: its result once done is closed.
 type copyMake struct {
+	path string // the original read for it
 	done chan struct{}
 	seg  *copySegment
 	err  error
 }
 
-// wait is the make's result, or ctx's error when ctx ends first.
+// wait is the make's result, or an error when ctx ends first or a read of the
+// original is late (storage.Wait): the make goes on then.
 func (m *copyMake) wait(ctx context.Context) (*copySegment, error) {
-	select {
-	case <-m.done:
-		return m.seg, m.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := storage.Wait(ctx, m.path, m.done); err != nil {
+		return nil, err
 	}
+	return m.seg, m.err
 }
 
 // retryable says whether a copy segment's error is worth one more try at
 // once: a read the storage failed.
 func retryable(err error) bool {
-	return err != nil && transientCopyError(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	return err != nil && transientCopyError(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, storage.ErrAway)
 }
 
 // ensureCopySegment is segment n of the copy of src: the copy cache's, else
@@ -849,8 +862,7 @@ func retryable(err error) bool {
 // for as long as its context lasts; a make takes its slot before it is
 // registered, so a prefetch waiting for a slot of its own (background) holds
 // up no request for the same segment.
-func (h *HLSHandler) ensureCopySegment(ctx context.Context, src *source, ix *streamcopy.Index, n int, background bool) (seg *copySegment,
-	err error) {
+func (h *HLSHandler) ensureCopySegment(ctx context.Context, src *source, ix *streamcopy.Index, n int, background bool) (*copySegment, error) {
 	key := h.copyKey(src, ix, n)
 	if s := h.copyCache.get(key); s != nil {
 		return s, nil
@@ -879,46 +891,42 @@ func (h *HLSHandler) ensureCopySegment(ctx context.Context, src *source, ix *str
 	if h.copyMakes == nil {
 		h.copyMakes = map[string]*copyMake{}
 	}
-	m = &copyMake{done: make(chan struct{})}
+	m = &copyMake{path: src.file, done: make(chan struct{})}
 	h.copyMakes[key] = m
 	h.copyMu.Unlock()
 
-	// Whatever happens, the slot goes back and the requests that joined get
-	// the make's result.
-	defer func() {
-		if r := recover(); r != nil {
-			m.seg, m.err = nil, recoveredCopy(fmt.Sprintf("segment %d of %s", n, src.label()), r)
-		}
-		release()
-		h.copyMu.Lock()
-		delete(h.copyMakes, key)
-		h.copyMu.Unlock()
-		close(m.done)
-		seg, err = m.seg, m.err
-	}()
-	m.seg, m.err = h.makeCopySegment(src, ix, n, key)
-	return m.seg, m.err
+	makeIt := func() {
+		// Whatever happens, the slot goes back and the requests that joined
+		// get the make's result.
+		defer func() {
+			if r := recover(); r != nil {
+				m.seg, m.err = nil, recoveredCopy(fmt.Sprintf("segment %d of %s", n, src.label()), r)
+			}
+			release()
+			h.copyMu.Lock()
+			delete(h.copyMakes, key)
+			h.copyMu.Unlock()
+			close(m.done)
+		}()
+		m.seg, m.err = h.makeCopySegment(src, ix, n, key)
+	}
+	if storage.Further() == 0 {
+		makeIt()
+		return m.seg, m.err
+	}
+	// Refused, the request leaves it to be made for the next one.
+	go makeIt()
+	return m.wait(ctx)
 }
 
 // acquireCopySlot waits for one of the slots copy segments of the original at
-// path are made in; of several media roots one takes all of them but one, as
-// with ffmpeg's (acquireFFmpegSlot).
+// path are made in, as acquireFFmpegSlot does for ffmpeg's.
 func acquireCopySlot(ctx context.Context, path string, background bool) (release func(), err error) {
 	slots, name := copySlots, "copy"
 	if background {
 		slots, name = copyPrefetchSlots, "copy prefetch"
 	}
-	unshare, err := storage.Share(ctx, name, cap(slots), path)
-	if err != nil {
-		return nil, err
-	}
-	select {
-	case slots <- struct{}{}:
-		return func() { <-slots; unshare() }, nil
-	case <-ctx.Done():
-		unshare()
-		return nil, ctx.Err()
-	}
+	return storage.Place(ctx, name, slots, path)
 }
 
 // makeCopySegment makes segment n of the copy of src (key) and keeps it in
@@ -978,11 +986,7 @@ func produceCopy(path string, ix *streamcopy.Index, n int, tracks []int) (out *s
 	if st.Size() != ix.Size || st.ModTime().UnixNano() != ix.ModTime {
 		return nil, errOriginalChanged
 	}
-	out, err = ix.Produce(f, n, tracks)
-	if away := gaveUp(f); away != nil {
-		return nil, away
-	}
-	return out, err
+	return ix.Produce(f, n, tracks)
 }
 
 // prefetchCopy has segment n of the copy of src made in the background,

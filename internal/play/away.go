@@ -1,33 +1,40 @@
 package play
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"io"
+	"fmt"
+	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
+	"syscall"
+	"time"
 
 	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
-// A media root can be a volume on a server of its own, and while that server
-// is away a read of it waits, for as long as it is. Every read of a file under
-// the media roots therefore goes through internal/storage, which gives it up
-// after its limit and holds no more than a few of one root's (storage.ErrAway).
-// A request that needs such a file is answered 503 storage-away: the title
-// cannot be played now, and nothing is said about the file. The cache folder is
-// the pod's own disk and is read without a limit.
+// A further media root is a volume on a server of its own, and while that
+// server is away a read of it waits, for as long as it is. Every read of a file
+// under the media roots therefore goes through internal/storage, which refuses
+// it after its limit and holds no more than a few of one root's
+// (storage.ErrAway); with one media root it is the plain read. A request that
+// needs such a file is answered 503 storage-away: the title cannot be played
+// now, and nothing is said about the file. The cache folder is the pod's own
+// disk and is read without a limit.
 
 // NameRoots tells internal/storage the folders reads are counted for: the
 // media roots value names (MEDIA_ROOT), and the package store of the packages
-// from before the library. Called once, before anything is served.
+// from before the library, which is the first one's. Called once, before
+// anything is served.
 func NameRoots(value string) { storage.SetRoots(mediaRoots(value), legacyPackageStore) }
 
 // storageAway answers a request whose file's root does not answer.
 func storageAway(w http.ResponseWriter) {
+	w.Header().Del("ETag")
+	w.Header().Del("Last-Modified")
 	w.Header().Set("Cache-Control", "no-store")
 	http.Error(w, storage.ErrAway.Error(), http.StatusServiceUnavailable)
 }
@@ -42,116 +49,132 @@ func answeredAway(w http.ResponseWriter, err error) bool {
 	return true
 }
 
+// unheard is err when it says nothing of the file: its root did not answer, or
+// the client left before it did. No other way to play is chosen for it: it
+// goes up to the answer.
+func unheard(err error) error {
+	if errors.Is(err, storage.ErrAway) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}
+
+// mediaError answers a request whose file under the media roots gave err: 404
+// missing only for one that is not there, 403 for one that may not be read, 503
+// for one whose root does not answer. What the caller set of the file does not
+// describe the answer. err names the file by its whole path, so it goes to the
+// log only.
+func mediaError(w http.ResponseWriter, err error, missing string) {
+	if errors.Is(err, context.Canceled) {
+		return // nobody hears it
+	}
+	for _, name := range []string{"Cache-Control", "ETag", "Last-Modified"} {
+		w.Header().Del(name)
+	}
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		http.Error(w, missing, http.StatusNotFound)
+		return
+	}
+	log.Printf("media file: %v", err)
+	switch {
+	case answeredAway(w, err):
+	case errors.Is(err, fs.ErrPermission):
+		http.Error(w, "forbidden", http.StatusForbidden)
+	default:
+		http.Error(w, "read failed", http.StatusInternalServerError)
+	}
+}
+
+// found runs try on the file at path, and once more on the one retry (nil:
+// none) finds in its place when that failed: a version removed since it was
+// resolved. A root that does not answer says nothing of the file: it is not
+// looked for elsewhere. It returns the path tried last.
+func found(path string, retry func() (string, error), try func(path string) error) (string, error) {
+	err := try(path)
+	var read readError
+	if err == nil || retry == nil || unheard(err) != nil || errors.As(err, &read) {
+		return path, err
+	}
+	again, away := retry()
+	if away != nil {
+		return path, away
+	}
+	if again == "" {
+		return path, err
+	}
+	return again, try(again)
+}
+
+// readError is a file that was there and could not be read.
+type readError struct{ error }
+
+func (e readError) Unwrap() error { return e.error }
+
 // serveMediaFile is http.ServeFile of a regular file under the media roots, st
-// its Stat: the same answer, its ranges and validators included, and 503 where
-// the root does not answer. The first bytes of the body are read before the
-// answer is begun, so that a root that stops answering there is a 503, not a
-// 200 that breaks off; later, a body that stops short of its length is an
-// error to the client.
-//
-// With one media root it is http.ServeFile.
+// its Stat. With several roots the file is read whole before the answer is
+// begun, through packagedCache: a root that stops answering is a 503, not a 200
+// that breaks off.
 func serveMediaFile(w http.ResponseWriter, r *http.Request, path string, st os.FileInfo) {
-	if _, several := storage.Root(path); !several {
+	if storage.Further() == 0 {
 		http.ServeFile(w, r, path)
 		return
 	}
-	f, err := storage.Open(r.Context(), path)
-	if answeredAway(w, err) {
-		return
-	}
+	e, _, err := loadPackaged(r.Context(), path, st.ModTime())
 	if err != nil {
-		http.Error(w, "file missing", http.StatusNotFound)
+		mediaError(w, err, "file missing")
 		return
 	}
-	defer f.Close()
-	body := &mediaBody{f: f, size: st.Size(), at: firstByte(r.Header.Get("Range"), st.Size())}
-	if r.Method != http.MethodHead && errors.Is(body.readAhead(), storage.ErrAway) {
-		// What the caller set of the file does not describe the refusal.
-		w.Header().Del("ETag")
-		w.Header().Del("Last-Modified")
-		storageAway(w)
-		return
+	if w.Header().Get("ETag") != "" {
+		w.Header().Set("ETag", fileTag(int64(len(e.bytes)), e.mtime))
 	}
-	http.ServeContent(w, r, filepath.Base(path), st.ModTime(), body)
+	http.ServeContent(w, r, filepath.Base(path), e.mtime, bytes.NewReader(e.bytes))
 }
 
-// aheadBytes is what is read of a body before its answer is begun: as much as
-// one read of its copy.
-const aheadBytes = 32 << 10
-
-// mediaBody is the file f of size bytes as http.ServeContent reads it, the
-// bytes at at already in hand. The size is the caller's: seeking asks the
-// storage nothing.
-type mediaBody struct {
-	f         storage.File
-	size, off int64
-	at        int64
-	ahead     []byte
+// fileTag is the ETag of a file served as it is.
+func fileTag(size int64, mtime time.Time) string {
+	return fmt.Sprintf(`"%x-%x"`, size, mtime.UnixNano())
 }
 
-// readAhead reads the bytes at at; an error other than the storage's being
-// away is left for the read that meets it again.
-func (b *mediaBody) readAhead() error {
-	n := min(aheadBytes, b.size-b.at)
-	if n <= 0 {
-		return nil
+// ahead makes the calls that a request makes one after the other at the same
+// time, once the first of them is slow: on a storage that takes longer than
+// the limit for each, a player that tries again then waits for two of them,
+// not for all. A request on a storage that answers makes its own calls only,
+// as one with one media root does. stop ends the wait for the first.
+func ahead(calls ...func()) (stop func()) {
+	if storage.Further() == 0 {
+		return func() {}
 	}
-	p := make([]byte, n)
-	got, err := b.f.ReadAt(p, b.at)
-	b.ahead = p[:got]
-	return err
-}
-
-func (b *mediaBody) Read(p []byte) (int, error) {
-	if i := b.off - b.at; i >= 0 && i < int64(len(b.ahead)) {
-		n := copy(p, b.ahead[i:])
-		b.off += int64(n)
-		return n, nil
-	}
-	if b.off >= b.size {
-		return 0, io.EOF
-	}
-	n, err := b.f.ReadAt(p[:min(int64(len(p)), b.size-b.off)], b.off)
-	b.off += int64(n)
-	if n > 0 && errors.Is(err, io.EOF) {
-		err = nil
-	}
-	return n, err
-}
-
-func (b *mediaBody) Seek(offset int64, whence int) (int64, error) {
-	switch whence {
-	case io.SeekCurrent:
-		offset += b.off
-	case io.SeekEnd:
-		offset += b.size
-	}
-	if offset < 0 {
-		return 0, errors.New("seek before the start of the file")
-	}
-	b.off = offset
-	return offset, nil
-}
-
-// firstByte is where the body of a file of size bytes begins for a request
-// with the Range header rng: its first range's start, else 0.
-func firstByte(rng string, size int64) int64 {
-	spec, ok := strings.CutPrefix(rng, "bytes=")
-	if !ok {
-		return 0
-	}
-	spec, _, _ = strings.Cut(spec, ",")
-	from, to, _ := strings.Cut(strings.TrimSpace(spec), "-")
-	if from == "" { // the last bytes
-		if n, err := strconv.ParseInt(to, 10, 64); err == nil && n > 0 {
-			return max(0, size-n)
+	t := time.AfterFunc(storage.Limit()/10, func() {
+		for _, call := range calls {
+			go call()
 		}
-		return 0
+	})
+	return func() { t.Stop() }
+}
+
+// aheadPackaged is what ahead calls for the package file at path.
+func aheadPackaged(path string) []func() {
+	return []func(){
+		func() { _, _ = statMedia(path) },
+		func() {
+			if _, held := packagedCache.Load(path); !held {
+				_, _, _ = loadPackaged(context.Background(), path, time.Time{})
+			}
+		},
 	}
-	if n, err := strconv.ParseInt(from, 10, 64); err == nil && n > 0 {
-		return n
-	}
-	return 0
+}
+
+// aheadRecord is what ahead calls for the record of the package p and for its
+// master, which are read one after the other.
+func aheadRecord(p *pkgDir) []func() {
+	record := p.path(p.record)
+	return append(aheadPackaged(p.path("hls", "master.m3u8")),
+		func() { _, _ = statMedia(record) },
+		func() {
+			if _, held := manifestCache.Load(record); !held {
+				_, _ = readMedia(record)
+			}
+		})
 }
 
 // statMedia, readMedia and openMedia are os.Stat, os.ReadFile and os.Open of a
@@ -164,13 +187,11 @@ func readMedia(path string) ([]byte, error) {
 	return storage.ReadFile(context.Background(), path)
 }
 
-func openMedia(path string) (storage.File, error) {
-	return storage.Open(context.Background(), path)
-}
+func openMedia(path string) (storage.File, error) { return storage.Open(path) }
 
-// gaveUp is storage.ErrAway once a read of f was given up, else nil. A decoder
-// may word such a read as its own error, or take the file for a shorter one:
-// what it made then says nothing about the file.
+// gaveUp is storage.ErrAway once a read of f was given up, else nil. A tool f is
+// fed to takes such a read for the file's end: what it made then says nothing
+// about the file.
 func gaveUp(f any) error {
 	if g, ok := f.(interface{ Err() error }); ok {
 		return g.Err()

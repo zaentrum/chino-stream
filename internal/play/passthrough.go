@@ -79,7 +79,7 @@ func copyNamespace(file string) (ns, stamp string, err error) {
 // miss. The plan is small (~few KB per movie) so we just JSON-encode it next
 // to the segment cache.
 func (h *HLSHandler) loadOrBuildPlan(ctx context.Context, src *source) (*passPlan, error) {
-	return h.loadOrBuildPlanAt(ctx, src, 0)
+	return storage.Once(ctx, src.file, "", func(ctx context.Context) (*passPlan, error) { return h.loadOrBuildPlanAt(ctx, src, 0) })
 }
 
 // loadOrBuildPlanAt is loadOrBuildPlan reading an original without sample
@@ -240,9 +240,6 @@ func keyframesViaMp4ff(src string, originNs int64) ([]float64, error) {
 	}
 	defer f.Close()
 	mf, err := mp4.DecodeFile(f, mp4.WithDecodeMode(mp4.DecModeLazyMdat))
-	if away := gaveUp(f); away != nil {
-		return nil, away
-	}
 	if err != nil {
 		return nil, fmt.Errorf("mp4 decode: %w", err)
 	}
@@ -279,7 +276,7 @@ func probeDurationMs(ctx context.Context, ffprobeBin, src string) (int64, error)
 	said := &toolMessages{}
 	var stdout bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, said
-	err := storage.Run(ctx, cmd, src)
+	err := storage.Run(ctx, cmd, src, nil)
 	out := stdout.Bytes()
 	// A read the storage failed is that failure, however ffprobe ended.
 	if serr := said.err(); serr != nil {
@@ -361,20 +358,17 @@ func runKeyframes(ctx context.Context, ffprobeBin, src string, rate int64, piped
 	var stdout, stderr bytes.Buffer
 	said := &toolMessages{}
 	cmd.Stdout, cmd.Stderr = &stdout, io.MultiWriter(said, &stderr)
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	if rate > 0 {
-		lowestPriority(cmd.Process.Pid)
-	}
-	// A failed read of the file fed to it is Wait's error when ffprobe
+	// A failed read of the file fed to it is Run's error when ffprobe
 	// itself ended well; one ffprobe says it had is that failure, however
 	// it ended. A read that was given up is one whatever ffprobe made of
 	// the end of its input.
-	stop := storage.Watch(ctx, cmd.Process, named)
-	err := cmd.Wait()
-	if away := stop(); away != nil && err != nil {
-		return nil, away
+	err := storage.Run(ctx, cmd, named, func(p *os.Process) {
+		if rate > 0 {
+			lowestPriority(p.Pid)
+		}
+	})
+	if errors.Is(err, storage.ErrAway) {
+		return nil, err
 	}
 	if away := gaveUp(fed); away != nil {
 		return nil, away
@@ -624,13 +618,16 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "segment past end", http.StatusNotFound)
 		return
 	}
-	short, err := h.ensurePassthroughSegment(r.Context(), itemID, plan, seg, cachePath, func(ctx context.Context, out io.Writer) (madeCopy, error) {
-		if ix != nil {
-			made, err := ix.made(seg, out)
-			countRemux("copy-segment", err)
-			return made, err
-		}
-		return h.cutSegment(ctx, src, plan, seg, ns, out)
+	// Refused, the request leaves it to be made for the next one.
+	short, err := storage.Once(r.Context(), src.file, "", func(ctx context.Context) (string, error) {
+		return h.ensurePassthroughSegment(ctx, itemID, plan, seg, cachePath, func(ctx context.Context, out io.Writer) (madeCopy, error) {
+			if ix != nil {
+				made, err := ix.made(seg, out)
+				countRemux("copy-segment", err)
+				return made, err
+			}
+			return h.cutSegment(ctx, src, plan, seg, ns, out)
+		})
 	})
 	if err != nil {
 		log.Printf("passthrough seg %s/%d: %v", itemID, seg, err)

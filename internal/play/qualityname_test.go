@@ -504,7 +504,7 @@ func TestALibraryVersionNamesItsCopiedRungOriginal(t *testing.T) {
 	if err != nil || p == nil || mf == nil {
 		t.Fatalf("the previous version: %v %v %v", p, mf, err)
 	}
-	master, err := readPackagedMaster(p)
+	master, err := readPackagedMaster(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,8 +734,8 @@ func TestPlaysOriginal(t *testing.T) {
 		{off, "transcode", false},
 		{on, "transcode", false},
 	} {
-		if got := tc.h.playsOriginal(src, onTheFlyPlan{mode: tc.mode}); got != tc.want {
-			t.Errorf("%s, live %v: %v, want %v", tc.mode, tc.h.Live.On(), got, tc.want)
+		if got, err := tc.h.playsOriginal(src, onTheFlyPlan{mode: tc.mode}); got != tc.want || err != nil {
+			t.Errorf("%s, live %v: %v, %v, want %v", tc.mode, tc.h.Live.On(), got, err, tc.want)
 		}
 	}
 }

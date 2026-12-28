@@ -163,20 +163,21 @@ func (s *SubtitleJobs) job(w subtitleWork) *subtitleJob {
 
 // next gives waiting jobs their turns, in the order they came: one job at a
 // time reads an original, and no more jobs run than the one taking its turn
-// allows. With several media roots those of one root take all of those places
-// but one, so that a root that hangs does not take them all. A job whose
-// original is being read, or whose root has its share, waits without holding
-// up those behind it; one that has to wait for a place does. The caller holds
-// s.mu.
+// allows. Every media root beside the first adds a place to those, and the
+// jobs of one root hold no more than the job allows, so that a root that hangs
+// does not take them all. A job whose original is being read, or whose root
+// has its places taken, waits without holding up those behind it; one that has
+// to wait for a place does. The caller holds s.mu.
 func (s *SubtitleJobs) next() {
+	further := storage.Further()
 	waiting := s.queue[:0]
 	for i, j := range s.queue {
-		root, several := storage.Root(j.work.source)
-		if s.reading[j.work.source] || several && s.ofRoot[root] >= max(1, j.work.atOnce-1) {
+		root, most := storage.Root(j.work.source), max(1, j.work.atOnce)
+		if s.reading[j.work.source] || further > 0 && s.ofRoot[root] >= most {
 			waiting = append(waiting, j)
 			continue
 		}
-		if s.running >= max(1, j.work.atOnce) {
+		if s.running >= most+further {
 			waiting = append(waiting, s.queue[i:]...)
 			break
 		}
@@ -225,8 +226,7 @@ func (s *SubtitleJobs) run(j *subtitleJob) {
 	if !shut {
 		delete(s.reading, w.source)
 		s.running--
-		root, _ := storage.Root(w.source)
-		s.ofRoot[root]--
+		s.ofRoot[storage.Root(w.source)]--
 		s.next()
 	}
 	s.mu.Unlock()

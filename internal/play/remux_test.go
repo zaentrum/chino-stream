@@ -200,8 +200,8 @@ func TestCopyRemuxPlanIsTheFFmpegPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if isoBMFF(tsProbe.Container) || copyRemuxable(&source{key: "ts", file: ts, probe: &tsProbe}) {
-		t.Errorf("an MPEG-TS original (%s) is stream-copied", tsProbe.Container)
+	if ix, err := sourceCopyIndex(&source{key: "ts", file: ts, probe: &tsProbe}); isoBMFF(tsProbe.Container) || ix != nil || err != nil {
+		t.Errorf("an MPEG-TS original (%s) is stream-copied (%v)", tsProbe.Container, err)
 	}
 	on := &HLSHandler{CacheDir: t.TempDir(), Live: &LiveWorker{mode: LiveWorkerOn}}
 	caps := ParseCaps("avc,aac")

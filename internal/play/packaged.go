@@ -39,7 +39,7 @@ import (
 // and the file in the folder answered then; "" when that is the same folder.
 // path is "" when the item has no package to serve, err set when katalog-api
 // could not say (packagedError).
-func (h *HLSHandler) packagedFile(r *http.Request, rel ...string) (path string, retry func() string, err error) {
+func (h *HLSHandler) packagedFile(r *http.Request, rel ...string) (path string, retry func() (string, error), err error) {
 	itemID := chi.URLParam(r, "itemId")
 	pin := r.URL.Query().Get("v")
 	p, _, err := h.Packages.itemPackage(r.Context(), itemID, pin, false)
@@ -50,21 +50,21 @@ func (h *HLSHandler) packagedFile(r *http.Request, rel ...string) (path string, 
 		return "", nil, err
 	}
 	caps := capsOf(r)
-	if tall, err := tallFile(p, caps, rel); err != nil {
+	if tall, err := tallFile(r.Context(), p, caps, rel); err != nil {
 		return "", nil, err
 	} else if tall {
 		return "", nil, errTaller
 	}
-	return p.path(rel...), func() string {
+	return p.path(rel...), func() (string, error) {
 		h.Packages.forgetComplete(p.dir)
 		again, _, err := h.Packages.itemPackageAgain(r.Context(), itemID, pin, false)
 		if err != nil || again == nil || again.dir == p.dir {
-			return ""
+			return "", unheard(err)
 		}
-		if tall, err := tallFile(again, caps, rel); tall || err != nil {
-			return ""
+		if tall, err := tallFile(r.Context(), again, caps, rel); tall || err != nil {
+			return "", err
 		}
-		return again.path(rel...)
+		return again.path(rel...), nil
 	}, nil
 }
 
@@ -200,7 +200,7 @@ var playlistVariants sync.Map // map[variantBase]string
 // carrying the request's query, then serves it with an ETag and a short
 // max-age so browser revisits short-circuit at the cache layer. retry, when
 // set, finds the file anew should it be missing (packagedFile).
-func servePlaylistCached(w http.ResponseWriter, r *http.Request, path string, retry func() string) {
+func servePlaylistCached(w http.ResponseWriter, r *http.Request, path string, retry func() (string, error)) {
 	servePlaylistCachedTransform(w, r, path, r.URL.RawQuery, retry, nil)
 }
 
@@ -211,7 +211,7 @@ func servePlaylistCached(w http.ResponseWriter, r *http.Request, path string, re
 // lacks it. The transform runs once per (path, query) cache miss; cache hits
 // serve the already-transformed body. It returns the body served (also on a
 // 304), nil when there is none.
-func servePlaylistCachedTransform(w http.ResponseWriter, r *http.Request, path, query string, retry func() string, transform func(string) string) []byte {
+func servePlaylistCachedTransform(w http.ResponseWriter, r *http.Request, path, query string, retry func() (string, error), transform func(string) string) []byte {
 	return servePlaylistCachedVariant(w, r, path, query, retry, "", transform)
 }
 
@@ -219,19 +219,10 @@ func servePlaylistCachedTransform(w http.ResponseWriter, r *http.Request, path, 
 // kept apart by variant as well: what else than the playlist's own bytes and
 // the query its transform's output depends on (serveRenditionPlaylist: the
 // version of the init segment it names).
-func servePlaylistCachedVariant(w http.ResponseWriter, r *http.Request, path, query string, retry func() string, variant string, transform func(string) string) []byte {
-	st, err := statMedia(path)
-	if err != nil && retry != nil {
-		if again := retry(); again != "" {
-			path = again
-			st, err = statMedia(path)
-		}
-	}
-	if answeredAway(w, err) {
-		return nil
-	}
+func servePlaylistCachedVariant(w http.ResponseWriter, r *http.Request, path, query string, retry func() (string, error), variant string, transform func(string) string) []byte {
+	path, st, err := statFound(r.Context(), path, retry)
 	if err != nil {
-		http.Error(w, "playlist not found", http.StatusNotFound)
+		mediaError(w, err, "playlist not found")
 		return nil
 	}
 	// The key holds the query so different ?caps=…/?q=… rewrites stay
@@ -241,15 +232,12 @@ func servePlaylistCachedVariant(w http.ResponseWriter, r *http.Request, path, qu
 	marked, values, keep := templateQuery(query)
 	if !keep {
 		// served as before, rewritten whole, and kept by no cache
-		raw, err := readPackagedBytes(path, st.ModTime())
-		if answeredAway(w, err) {
-			return nil
-		}
+		e, _, err := loadPackaged(r.Context(), path, st.ModTime())
 		if err != nil {
-			http.Error(w, "playlist not found", http.StatusNotFound)
+			mediaError(w, err, "playlist not found")
 			return nil
 		}
-		body := rewriteM3U8URIs(string(raw), query)
+		body := rewriteM3U8URIs(string(e.bytes), query)
 		if transform != nil {
 			body = transform(body)
 		}
@@ -271,22 +259,19 @@ func servePlaylistCachedVariant(w http.ResponseWriter, r *http.Request, path, qu
 	// stream-token query is a fresh miss; without this fall-through
 	// every first-fetch of a freshly-cached playlist would still hit
 	// NFS and the warm-pool buys nothing for the playlist leg.
-	raw, err := readPackagedBytes(path, st.ModTime())
-	if answeredAway(w, err) {
-		return nil
-	}
+	e, _, err := loadPackaged(r.Context(), path, st.ModTime())
 	if err != nil {
-		http.Error(w, "playlist not found", http.StatusNotFound)
+		mediaError(w, err, "playlist not found")
 		return nil
 	}
-	body := rewriteM3U8URIs(string(raw), marked)
+	body := rewriteM3U8URIs(string(e.bytes), marked)
 	if transform != nil {
 		body = transform(body)
 	}
 	out := []byte(body)
 	sum := sha1.Sum(out)
 	etag := `"` + hex.EncodeToString(sum[:]) + `"`
-	storePlaylist(cacheKey, &playlistCacheEntry{body: out, etag: etag, mtime: st.ModTime()})
+	storePlaylist(cacheKey, &playlistCacheEntry{body: out, etag: etag, mtime: e.mtime})
 	if variant != "" {
 		// the entry of the variant before (an init's version, a record,
 		// before it changed) is never asked for again: drop it
@@ -352,7 +337,11 @@ func recordVariant(mf *pkgmanifest.Manifest) string {
 // bytes no player asked for — and no segments without t, since the player
 // may start anywhere (a resume, a Zap card's midpoint).
 func (h *HLSHandler) servePackagedMaster(w http.ResponseWriter, r *http.Request, p *pkgDir, mf *pkgmanifest.Manifest) {
-	caps := capsOf(r).of(p, mf)
+	caps := capsOf(r).of(r.Context(), p, mf)
+	if caps.away != nil {
+		packagedError(w, caps.away)
+		return
+	}
 	q := r.URL.Query().Get("q")
 	// An older shaka didn't emit VIDEO-RANGE, so a packaged HDR HEVC
 	// rendition is mis-signalled as SDR and HDR displays never engage HDR
@@ -497,23 +486,26 @@ func (h *HLSHandler) PackagedRenditionPlaylist(w http.ResponseWriter, r *http.Re
 // renames the new file into place, its size and, on a store whose times are
 // coarse, its modification time as they were. The segments' URIs are as
 // before; a playlist none of whose inits is there is served as it is.
-func serveRenditionPlaylist(w http.ResponseWriter, r *http.Request, path string, retry func() string) {
-	st, err := statMedia(path)
-	if err != nil && retry != nil {
-		if again := retry(); again != "" {
-			path = again
-			st, err = statMedia(path)
-		}
-	}
+func serveRenditionPlaylist(w http.ResponseWriter, r *http.Request, path string, retry func() (string, error)) {
+	defer ahead(append(aheadPackaged(path), aheadPackaged(filepath.Join(filepath.Dir(path), "init.mp4"))...)...)()
+	path, st, err := statFound(r.Context(), path, retry)
+	var uris []string
 	var versions map[string]string
 	if err == nil {
-		versions = initVersions(filepath.Dir(path), mapURIsOf(path, st))
+		uris, err = mapURIsOf(r.Context(), path, st)
+	}
+	if err == nil {
+		versions, err = initVersions(r.Context(), filepath.Dir(path), uris)
+	}
+	if unheard(err) != nil {
+		mediaError(w, err, "playlist not found")
+		return
 	}
 	if len(versions) == 0 {
 		servePlaylistCached(w, r, path, nil)
 		return
 	}
-	uris := make([]string, 0, len(versions))
+	uris = uris[:0:0]
 	for uri := range versions {
 		uris = append(uris, uri)
 	}
@@ -570,21 +562,21 @@ type initVersionEntry struct {
 // mapURIsOf is the URIs the #EXT-X-MAP lines of the playlist at path name
 // (their queries left out), each once, read again only once the playlist
 // is another file than it was.
-func mapURIsOf(path string, st os.FileInfo) []string {
+func mapURIsOf(ctx context.Context, path string, st os.FileInfo) ([]string, error) {
 	id := fileIDOf(st)
 	if v, ok := mapURIsCache.Load(path); ok && v.(*mapURIsEntry).id == id {
 		v.(*mapURIsEntry).used.Store(time.Now().UnixNano())
-		return v.(*mapURIsEntry).uris
+		return v.(*mapURIsEntry).uris, nil
 	}
-	raw, err := readPackagedBytes(path, st.ModTime())
+	held, _, err := loadPackaged(ctx, path, st.ModTime())
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	uris := mapURIsIn(string(raw))
+	uris := mapURIsIn(string(held.bytes))
 	e := &mapURIsEntry{id: id, uris: uris}
 	e.used.Store(time.Now().UnixNano())
 	mapURIsCache.Store(path, e)
-	return uris
+	return uris, nil
 }
 
 // mapURIsIn is the URIs the #EXT-X-MAP lines of body name, each once: those
@@ -604,49 +596,67 @@ func mapURIsIn(body string) []string {
 
 // initVersions is the version of each init segment uris names, beside the
 // playlist in the folder dir, by its URI (initVersionAt). An init that is
-// not there, or too large to be one, has none.
-func initVersions(dir string, uris []string) map[string]string {
+// not there, or too large to be one, has none; an error is one that says
+// nothing of an init (unheard).
+func initVersions(ctx context.Context, dir string, uris []string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, uri := range uris {
-		if v := initVersionAt(filepath.Join(dir, filepath.FromSlash(uri))); v != "" {
+		v, err := initVersionAt(ctx, filepath.Join(dir, filepath.FromSlash(uri)))
+		if err != nil {
+			return nil, err
+		}
+		if v != "" {
 			out[uri] = v
 		}
 	}
-	return out
+	return out, nil
 }
 
 // initVersionAt is the version of the init segment at path: the first 16
 // hex digits of the sha256 of its bytes, kept while the file is the one it
 // was (fileID) and read again — the read put in packagedCache as well, under
 // the path's load lock — once it is another; "" when there is none, or it is
-// no file of at most maxInitBytes.
-func initVersionAt(path string) string {
-	st, err := statMedia(path)
+// no file of at most maxInitBytes. An error is one that says nothing of it.
+func initVersionAt(ctx context.Context, path string) (string, error) {
+	st, err := storage.Stat(ctx, path)
 	if err != nil || !st.Mode().IsRegular() || st.Size() > maxInitBytes {
-		return ""
+		return "", unheard(err)
 	}
 	id := fileIDOf(st)
 	if v, ok := initVersionCache.Load(path); ok && v.(*initVersionEntry).id == id {
 		v.(*initVersionEntry).used.Store(time.Now().UnixNano())
-		return v.(*initVersionEntry).version
+		return v.(*initVersionEntry).version, nil
+	}
+	data, err := readInitAnew(ctx, path, st.ModTime())
+	if err != nil || int64(len(data)) > maxInitBytes {
+		return "", unheard(err)
+	}
+	version := initVersionOf(data)
+	// kept only while the file read is the one stat'ed: one renamed into
+	// place meanwhile is read again by the next request
+	if after, err := storage.Stat(ctx, path); err == nil && fileIDOf(after) == id {
+		e := &initVersionEntry{id: id, version: version}
+		e.used.Store(time.Now().UnixNano())
+		initVersionCache.Store(path, e)
+	}
+	return version, nil
+}
+
+// readInitAnew reads the init segment at path, which had mtime, whatever
+// packagedCache holds of it, and has it hold what was read.
+func readInitAnew(ctx context.Context, path string, mtime time.Time) ([]byte, error) {
+	if storage.Further() > 0 {
+		b, _, err := storage.Load(ctx, path, func(b []byte, st os.FileInfo) { storePackaged(path, b, st.ModTime()) })
+		return b, err
 	}
 	mu := packagedLoadLock(path)
 	mu.Lock()
 	defer mu.Unlock()
 	data, err := readInit(path)
-	if err != nil || int64(len(data)) > maxInitBytes {
-		return ""
+	if err == nil {
+		storePackaged(path, data, mtime)
 	}
-	version := initVersionOf(data)
-	storePackaged(path, data, st.ModTime())
-	// kept only while the file read is the one stat'ed: one renamed into
-	// place meanwhile is read again by the next request
-	if after, err := statMedia(path); err == nil && fileIDOf(after) == id {
-		e := &initVersionEntry{id: id, version: version}
-		e.used.Store(time.Now().UnixNano())
-		initVersionCache.Store(path, e)
-	}
-	return version
+	return data, err
 }
 
 // initVersionOf is the version of an init segment's bytes.
@@ -697,24 +707,15 @@ func withInitVersions(body string, versions map[string]string) string {
 // immutable while the file is that version, "no-store" when it is another (a
 // player holding a playlist from before a mend gets the bytes the init has
 // now, which no cache keeps under the old name).
-func serveInitSegment(w http.ResponseWriter, r *http.Request, path string, retry func() string) {
+func serveInitSegment(w http.ResponseWriter, r *http.Request, path string, retry func() (string, error)) {
 	asked := r.URL.Query().Get("init")
 	if asked == "" {
 		servePackagedStaticRetry(w, r, path, retry, "video/mp4", "init not found")
 		return
 	}
-	st, err := statMedia(path)
-	if err != nil && retry != nil {
-		if again := retry(); again != "" {
-			path = again
-			st, err = statMedia(path)
-		}
-	}
-	if answeredAway(w, err) {
-		return
-	}
+	path, st, err := statFound(r.Context(), path, retry)
 	if err != nil {
-		http.Error(w, "init not found", http.StatusNotFound)
+		mediaError(w, err, "init not found")
 		return
 	}
 	w.Header().Set("Content-Type", "video/mp4")
@@ -726,15 +727,9 @@ func serveInitSegment(w http.ResponseWriter, r *http.Request, path string, retry
 			return
 		}
 	}
-	mu := packagedLoadLock(path)
-	mu.Lock()
-	data, err := readInit(path)
-	if err == nil {
-		storePackaged(path, data, st.ModTime())
-	}
-	mu.Unlock()
+	data, err := readInitAnew(r.Context(), path, st.ModTime())
 	if err != nil {
-		readFailed(w, err)
+		mediaError(w, err, "init not found")
 		return
 	}
 	if initVersionOf(data) == asked {
@@ -760,23 +755,23 @@ func (h *HLSHandler) PackagedIframesPlaylist(w http.ResponseWriter, r *http.Requ
 // serveIframesPlaylist serves the I-frame playlist at path, its URIs
 // carrying the request's query; retry, when set, finds it anew should it be
 // missing.
-func serveIframesPlaylist(w http.ResponseWriter, r *http.Request, path string, retry func() string) {
-	body, err := readMedia(path)
-	if err != nil && retry != nil {
-		if again := retry(); again != "" {
-			path = again
-			body, err = readMedia(again)
-		}
-	}
-	if answeredAway(w, err) {
-		return
+func serveIframesPlaylist(w http.ResponseWriter, r *http.Request, path string, retry func() (string, error)) {
+	defer ahead(aheadPackaged(filepath.Join(filepath.Dir(path), "init.mp4"))...)()
+	var body []byte
+	path, err := found(path, retry, func(path string) (err error) {
+		body, err = storage.ReadFile(r.Context(), path)
+		return err
+	})
+	var versions map[string]string
+	if err == nil {
+		// its init named by its version, as the rendition playlist names it
+		versions, err = initVersions(r.Context(), filepath.Dir(path), mapURIsIn(string(body)))
 	}
 	if err != nil {
-		http.Error(w, "iframes not found", http.StatusNotFound)
+		mediaError(w, err, "iframes not found")
 		return
 	}
-	// its init named by its version, as the rendition playlist names it
-	out := withInitVersions(rewriteM3U8URIs(string(body), r.URL.RawQuery), initVersions(filepath.Dir(path), mapURIsIn(string(body))))
+	out := withInitVersions(rewriteM3U8URIs(string(body), r.URL.RawQuery), versions)
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write([]byte(out))
@@ -917,78 +912,52 @@ func servePackagedStatic(w http.ResponseWriter, r *http.Request, path, contentTy
 
 // servePackagedStaticRetry is servePackagedStatic with retry, which finds
 // the file anew should it be missing at path (packagedFile).
-func servePackagedStaticRetry(w http.ResponseWriter, r *http.Request, path string, retry func() string, contentType, notFoundMsg string) {
+func servePackagedStaticRetry(w http.ResponseWriter, r *http.Request, path string, retry func() (string, error), contentType, notFoundMsg string) {
 	servePackagedStaticTimed(w, r, path, retry, contentType, notFoundMsg)
 }
 
-// readFailed answers a packaged file that could not be read. err names it by
-// its whole path, so it goes to the log only.
-func readFailed(w http.ResponseWriter, err error) {
-	log.Printf("packaged: read failed: %v", err)
-	if answeredAway(w, err) {
-		return
+// statFound is the file at path and its Stat, or those of the one retry finds
+// in its place (found).
+func statFound(ctx context.Context, path string, retry func() (string, error)) (at string, st os.FileInfo, err error) {
+	at, err = found(path, retry, func(path string) (err error) {
+		st, err = storage.Stat(ctx, path)
+		return err
+	})
+	return at, st, err
+}
+
+// packagedNow is the package file at path as it is now, and how long reading
+// it took: from packagedCache while it is unchanged, which a stat says. With
+// several media roots a file that is not held is read without one: on a slow
+// storage each call counts.
+func packagedNow(ctx context.Context, path string) (*packagedCacheEntry, time.Duration, error) {
+	var mtime time.Time
+	if _, held := packagedCache.Load(path); held || storage.Further() == 0 {
+		st, err := storage.Stat(ctx, path)
+		if err != nil {
+			return nil, 0, err
+		}
+		mtime = st.ModTime()
 	}
-	http.Error(w, "read failed", http.StatusInternalServerError)
+	return loadPackaged(ctx, path, mtime)
 }
 
 // servePackagedStaticTimed is servePackagedStaticRetry, returning how long
 // reading the file from the storage took (0: it was in memory, or not read).
-func servePackagedStaticTimed(w http.ResponseWriter, r *http.Request, path string, retry func() string, contentType, notFoundMsg string) time.Duration {
-	st, err := statMedia(path)
-	if err != nil && retry != nil {
-		if again := retry(); again != "" {
-			path = again
-			st, err = statMedia(path)
-		}
-	}
-	if answeredAway(w, err) {
-		return 0
-	}
+func servePackagedStaticTimed(w http.ResponseWriter, r *http.Request, path string, retry func() (string, error), contentType, notFoundMsg string) time.Duration {
+	var entry *packagedCacheEntry
+	var read time.Duration
+	path, err := found(path, retry, func(path string) (err error) {
+		entry, read, err = packagedNow(r.Context(), path)
+		return err
+	})
 	if err != nil {
-		http.Error(w, notFoundMsg, http.StatusNotFound)
+		mediaError(w, err, notFoundMsg)
 		return 0
 	}
-	mtime := st.ModTime()
-
-	// Cache hit (matching mtime) → serve from memory.
-	if v, ok := packagedCache.Load(path); ok {
-		if entry := v.(*packagedCacheEntry); entry.mtime.Equal(mtime) {
-			entry.lastTouch.Store(time.Now().UnixNano())
-			w.Header().Set("Content-Type", contentType)
-			w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
-			http.ServeContent(w, r, filepath.Base(path), mtime, bytes.NewReader(entry.bytes))
-			return 0
-		}
-	}
-
-	// Cache miss. Serialise concurrent loaders of the same path so
-	// only one goroutine pays the NFS read cost; the others wait
-	// on the mutex and then hit the cache.
-	mu := packagedLoadLock(path)
-	mu.Lock()
-	defer mu.Unlock()
-	if v, ok := packagedCache.Load(path); ok {
-		if entry := v.(*packagedCacheEntry); entry.mtime.Equal(mtime) {
-			entry.lastTouch.Store(time.Now().UnixNano())
-			w.Header().Set("Content-Type", contentType)
-			w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
-			http.ServeContent(w, r, filepath.Base(path), mtime, bytes.NewReader(entry.bytes))
-			return 0
-		}
-	}
-
-	t0 := time.Now()
-	data, err := readMedia(path)
-	if err != nil {
-		readFailed(w, err)
-		return 0
-	}
-	read := time.Since(t0)
-	entry := storePackaged(path, data, mtime)
-
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
-	http.ServeContent(w, r, filepath.Base(path), mtime, bytes.NewReader(entry.bytes))
+	http.ServeContent(w, r, filepath.Base(path), entry.mtime, bytes.NewReader(entry.bytes))
 	return read
 }
 
@@ -1072,12 +1041,12 @@ func (h *HLSHandler) warmPackaged(p *pkgDir, mf *pkgmanifest.Manifest, caps Caps
 			log.Printf("warmPackaged %s panic: %v", p.dir, rec)
 		}
 	}()
-	caps = caps.of(p, mf)
-	if !packagedPlayableBy(mf, caps) {
+	caps = caps.of(context.Background(), p, mf)
+	if caps.away != nil || !packagedPlayableBy(mf, caps) {
 		return
 	}
 	warmPackagedFile(p.path("hls", "master.m3u8"))
-	master, err := readPackagedMaster(p)
+	master, err := readPackagedMaster(context.Background(), p)
 	if err != nil {
 		return
 	}
@@ -1270,26 +1239,57 @@ func pickWarmSegments(playlistPath string, tSec float64) []string {
 // the same cache plus the http write — keeping that path inline
 // avoids the extra alloc + copy here.
 func readPackagedBytes(path string, mtime time.Time) ([]byte, error) {
-	if v, ok := packagedCache.Load(path); ok {
-		if entry := v.(*packagedCacheEntry); entry.mtime.Equal(mtime) {
-			entry.lastTouch.Store(time.Now().UnixNano())
-			return entry.bytes, nil
+	e, _, err := loadPackaged(context.Background(), path, mtime)
+	if err != nil {
+		return nil, err
+	}
+	return e.bytes, nil
+}
+
+// loadPackaged is packagedCache's entry of path, whose Stat gave mtime, and
+// how long reading it took: 0 when it was held. Of several requests one reads
+// it and the others wait for that. With one media root they do so on the
+// path's load lock; with several nobody waits on a lock for a storage, they
+// join the read (storage.Load), and the entry has the mtime of the file read.
+func loadPackaged(ctx context.Context, path string, mtime time.Time) (*packagedCacheEntry, time.Duration, error) {
+	if e := heldPackaged(path, mtime); e != nil {
+		return e, 0, nil
+	}
+	if storage.Further() > 0 {
+		t0 := time.Now()
+		data, st, err := storage.Load(ctx, path, func(b []byte, st os.FileInfo) { storePackaged(path, b, st.ModTime()) })
+		if err != nil {
+			return nil, 0, err
 		}
+		if e := heldPackaged(path, st.ModTime()); e != nil {
+			return e, time.Since(t0), nil
+		}
+		return &packagedCacheEntry{bytes: data, mtime: st.ModTime()}, time.Since(t0), nil
 	}
 	mu := packagedLoadLock(path)
 	mu.Lock()
 	defer mu.Unlock()
-	if v, ok := packagedCache.Load(path); ok {
-		if entry := v.(*packagedCacheEntry); entry.mtime.Equal(mtime) {
-			entry.lastTouch.Store(time.Now().UnixNano())
-			return entry.bytes, nil
-		}
+	if e := heldPackaged(path, mtime); e != nil {
+		return e, 0, nil
 	}
+	t0 := time.Now()
 	data, err := readMedia(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, readError{err}
 	}
-	return storePackaged(path, data, mtime).bytes, nil
+	read := time.Since(t0)
+	return storePackaged(path, data, mtime), read, nil
+}
+
+// heldPackaged is packagedCache's entry of path as of mtime, nil for none.
+func heldPackaged(path string, mtime time.Time) *packagedCacheEntry {
+	v, ok := packagedCache.Load(path)
+	if !ok || !v.(*packagedCacheEntry).mtime.Equal(mtime) {
+		return nil
+	}
+	e := v.(*packagedCacheEntry)
+	e.lastTouch.Store(time.Now().UnixNano())
+	return e
 }
 
 // storePackaged puts path's bytes, read when the file had mtime, in
@@ -1436,7 +1436,7 @@ var manifestCache sync.Map // map[string]*manifestCacheEntry (path -> entry)
 // The parsed manifest is cached in-process keyed on the file's mtime,
 // so an operator who repackages an item picks up the new manifest on
 // the next request without a pod restart.
-func readPkgManifest(p *pkgDir) (*pkgmanifest.Manifest, error) {
+func readPkgManifest(ctx context.Context, p *pkgDir) (*pkgmanifest.Manifest, error) {
 	if p == nil {
 		return nil, os.ErrNotExist
 	}
@@ -1444,7 +1444,7 @@ func readPkgManifest(p *pkgDir) (*pkgmanifest.Manifest, error) {
 	if p.library() {
 		decode = pkgmanifest.FromPackageRecord
 	}
-	return readManifest(p.path(p.record), decode)
+	return readManifest(ctx, p.path(p.record), decode)
 }
 
 // itemPackageManifest is the package the item is served from (itemPackage,
@@ -1459,7 +1459,8 @@ func (r *Resolver) itemPackageManifest(ctx context.Context, itemID, pin string) 
 	if err != nil || p == nil {
 		return nil, nil, a, err
 	}
-	mf, err := readPkgManifest(p)
+	defer ahead(aheadRecord(p)...)()
+	mf, err := readPkgManifest(ctx, p)
 	if errors.Is(err, fs.ErrNotExist) {
 		r.forgetComplete(p.dir)
 		var again catalog.Playback
@@ -1467,9 +1468,9 @@ func (r *Resolver) itemPackageManifest(ctx context.Context, itemID, pin string) 
 			return nil, nil, a, err
 		}
 		a = again
-		mf, err = readPkgManifest(p)
+		mf, err = readPkgManifest(ctx, p)
 	}
-	if errors.Is(err, storage.ErrAway) {
+	if unheard(err) != nil {
 		return nil, nil, a, err
 	}
 	if err != nil {
@@ -1489,8 +1490,8 @@ func decodeManifest(raw []byte) (*pkgmanifest.Manifest, error) {
 
 // readManifest parses the record at path with decode, cached in
 // manifestCache until the file's mtime changes.
-func readManifest(path string, decode func([]byte) (*pkgmanifest.Manifest, error)) (*pkgmanifest.Manifest, error) {
-	st, err := statMedia(path)
+func readManifest(ctx context.Context, path string, decode func([]byte) (*pkgmanifest.Manifest, error)) (*pkgmanifest.Manifest, error) {
+	st, err := storage.Stat(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -1500,7 +1501,7 @@ func readManifest(path string, decode func([]byte) (*pkgmanifest.Manifest, error
 			return e.mf, nil
 		}
 	}
-	raw, err := readMedia(path)
+	raw, err := storage.ReadFile(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -1601,11 +1602,16 @@ func recordTitle(path string) (string, int) {
 // katalog-api's picture area of the title (area) as fractions of that
 // rung's frame (infoPictureArea), where it says one of it. original is the
 // language the title was made in: its audio tracks are marked (markOriginal).
-func writePackagedInfo(w http.ResponseWriter, p *pkgDir, mf *pkgmanifest.Manifest, caps Caps, q string, area *catalog.PictureArea, original string) {
+func writePackagedInfo(w http.ResponseWriter, r *http.Request, p *pkgDir, mf *pkgmanifest.Manifest, caps Caps, q string, area *catalog.PictureArea, original string) {
 	video := firstWithin(mf, caps)
 	var qualities []map[string]any
 	audioTracks, audioCodec := packagedAudioTracks(mf.Renditions.Audio), "aac"
-	if master, err := readPackagedMaster(p); err == nil {
+	master, err := readPackagedMaster(r.Context(), p)
+	if unheard(err) != nil {
+		packagedError(w, err)
+		return
+	}
+	if err == nil {
 		served := serveLadder(master, caps, q, twinsOf(mf))
 		for _, v := range mf.Renditions.Video {
 			if v.ID == served.video {
@@ -1874,12 +1880,10 @@ func packagedSubtitleTracks(subs []pkgmanifest.Subtitle) []map[string]any {
 
 // readPackagedMaster is the package's hls/master.m3u8 as packaged, through
 // packagedCache.
-func readPackagedMaster(p *pkgDir) (string, error) {
-	path := p.path("hls", "master.m3u8")
-	st, err := statMedia(path)
+func readPackagedMaster(ctx context.Context, p *pkgDir) (string, error) {
+	e, _, err := packagedNow(ctx, p.path("hls", "master.m3u8"))
 	if err != nil {
 		return "", err
 	}
-	b, err := readPackagedBytes(path, st.ModTime())
-	return string(b), err
+	return string(e.bytes), nil
 }
