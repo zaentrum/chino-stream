@@ -1,0 +1,264 @@
+== /api/play/packaged-ids
+200
+Content-Type: application/json
+Cache-Control: private, max-age=30
+{"ids":[]}
+== /api/play/11b2a7e0-0000-4000-8000-00000000000a/master.m3u8?caps=avc,hvc,aac
+200
+Content-Type: application/vnd.apple.mpegurl
+Cache-Control: private, max-age=60
+#EXTM3U
+## Media playlists by packager version v3.4.2-c819dea-release; master assembled by the zaentrum packager
+
+#EXT-X-INDEPENDENT-SEGMENTS
+
+#EXT-X-MEDIA:TYPE=AUDIO,URI="a0/playlist.m3u8?caps=avc,hvc,aac&v=b2b2b2b2-0000-4000-8000-0000000000b2",GROUP-ID="audio",LANGUAGE="en",NAME="English",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2"
+#EXT-X-MEDIA:TYPE=AUDIO,URI="a1/playlist.m3u8?caps=avc,hvc,aac&v=b2b2b2b2-0000-4000-8000-0000000000b2",GROUP-ID="audio",LANGUAGE="de",NAME="German",DEFAULT=NO,AUTOSELECT=YES,CHANNELS="2"
+
+#EXT-X-STREAM-INF:BANDWIDTH=7436688,AVERAGE-BANDWIDTH=7379965,CODECS="hvc1.1.6.L120.90,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=23.976,VIDEO-RANGE=SDR,AUDIO="audio",CLOSED-CAPTIONS=NONE,NAME="Original"
+v0/playlist.m3u8?caps=avc,hvc,aac&v=b2b2b2b2-0000-4000-8000-0000000000b2
+
+#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=105666,AVERAGE-BANDWIDTH=120782,CODECS="hvc1.1.6.L120.90",RESOLUTION=1920x1080,CLOSED-CAPTIONS=NONE,URI="v0/iframes.m3u8?caps=avc,hvc,aac&v=b2b2b2b2-0000-4000-8000-0000000000b2"
+== /api/play/11b2a7e0-0000-4000-8000-00000000000a/v0/playlist.m3u8
+200
+Content-Type: application/vnd.apple.mpegurl
+Cache-Control: private, max-age=60
+#EXTM3U
+#EXT-X-VERSION:6
+## Generated with https://github.com/shaka-project/shaka-packager version v3.4.2-c819dea-release
+#EXT-X-TARGETDURATION:7
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-MAP:URI="init.mp4?init=69b835e597046e28"
+#EXTINF:5.880,
+seg-00001.m4s
+#EXTINF:6.006,
+seg-00002.m4s
+#EXTINF:6.006,
+seg-00003.m4s
+#EXTINF:2.127,
+seg-00004.m4s
+#EXT-X-ENDLIST
+== /api/play/11b2a7e0-0000-4000-8000-00000000000a/v0/init.mp4
+200
+Content-Type: video/mp4
+Cache-Control: public, max-age=86400, immutable
+b2b2b2b2 init.mp4
+== /api/play/11b2a7e0-0000-4000-8000-00000000000a/v0/seg-00002.m4s
+200
+Content-Type: video/iso.segment
+Cache-Control: public, max-age=86400, immutable
+b2b2b2b2 seg-00002.m4s
+== /api/play/11b2a7e0-0000-4000-8000-00000000000a/a1/seg-00001.m4s
+200
+Content-Type: video/iso.segment
+Cache-Control: public, max-age=86400, immutable
+b2b2b2b2 seg-00001.m4s
+== /api/play/11b2a7e0-0000-4000-8000-00000000000a/s2/seg-00001.vtt
+200
+Content-Type: text/vtt; charset=utf-8
+Cache-Control: public, max-age=86400, immutable
+WEBVTT
+X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:9000
+
+00:00:01.000 --> 00:00:03.500 align:center
+Hallo.
+== /api/play/11b2a7e0-0000-4000-8000-00000000000a/info
+200
+Content-Type: application/json
+{"audio_codec":"aac","audio_tracks":[{"channels":2,"codec":"aac","default":true,"index":0,"language":"eng","name":"English","title":"English"},{"channels":2,"codec":"aac","index":1,"language":"ger","name":"German","title":"German"}],"container":"hls","default_quality":"high","duration_ms":20021,"encoder":"libx264","filename":"Clip (Remastered)","height":1080,"mode":"transcode","qualities":[{"label":"High (1080p)","name":"high"},{"label":"Medium (720p)","name":"medium"},{"label":"Low (480p)","name":"low"}],"reason":"The video is converted to H.264 and the audio to stereo AAC, because this device does not play HEVC.","subtitle_tracks":[{"codec":"webvtt","index":0,"language":"eng","name":"English","title":"English"},{"codec":"webvtt","forced":true,"index":1,"language":"eng","name":"English · Forced","title":"English · Forced"},{"codec":"webvtt","index":2,"language":"ger","name":"German","title":"German"}],"video_codec":"hevc","width":1920}
+== /api/play/11b2a7e0-0000-4000-8000-00000000000a/extras/e3e3e3e3-0000-4000-8000-0000000000e3/master.m3u8?caps=avc,hvc,aac
+200
+Content-Type: application/vnd.apple.mpegurl
+Cache-Control: private, max-age=60
+#EXTM3U
+## Media playlists by packager version v3.4.2-c819dea-release; master assembled by the zaentrum packager
+
+#EXT-X-INDEPENDENT-SEGMENTS
+
+#EXT-X-MEDIA:TYPE=AUDIO,URI="a0/playlist.m3u8?caps=avc,hvc,aac",GROUP-ID="audio",LANGUAGE="en",NAME="English",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2"
+#EXT-X-MEDIA:TYPE=AUDIO,URI="a1/playlist.m3u8?caps=avc,hvc,aac",GROUP-ID="audio",LANGUAGE="de",NAME="German",DEFAULT=NO,AUTOSELECT=YES,CHANNELS="2"
+
+#EXT-X-MEDIA:TYPE=SUBTITLES,URI="s0/playlist.m3u8?caps=avc,hvc,aac",GROUP-ID="subs",LANGUAGE="en",NAME="English",DEFAULT=NO,AUTOSELECT=YES
+#EXT-X-MEDIA:TYPE=SUBTITLES,URI="s1/playlist.m3u8?caps=avc,hvc,aac",GROUP-ID="subs",LANGUAGE="en",NAME="English (Forced)",DEFAULT=NO,AUTOSELECT=YES,FORCED=YES
+#EXT-X-MEDIA:TYPE=SUBTITLES,URI="s2/playlist.m3u8?caps=avc,hvc,aac",GROUP-ID="subs",LANGUAGE="de",NAME="German",DEFAULT=NO,AUTOSELECT=YES
+
+#EXT-X-STREAM-INF:BANDWIDTH=7436924,AVERAGE-BANDWIDTH=7380150,CODECS="hvc1.1.6.L120.90,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=23.976,VIDEO-RANGE=SDR,AUDIO="audio",SUBTITLES="subs",CLOSED-CAPTIONS=NONE,NAME="Original"
+v0/playlist.m3u8?caps=avc,hvc,aac
+
+#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=105666,AVERAGE-BANDWIDTH=120782,CODECS="hvc1.1.6.L120.90",RESOLUTION=1920x1080,CLOSED-CAPTIONS=NONE,URI="v0/iframes.m3u8?caps=avc,hvc,aac"
+== /api/play/11b2a7e0-0000-4000-8000-00000000000a/extras/e3e3e3e3-0000-4000-8000-0000000000e3/v0/seg-00001.m4s
+200
+Content-Type: video/iso.segment
+Cache-Control: public, max-age=86400, immutable
+a1a1a1a1 seg-00001.m4s
+== /api/play/11b2a7e0-0000-4000-8000-00000000000a/extras/e3e3e3e3-0000-4000-8000-0000000000e3/info
+200
+Content-Type: application/json
+{"audio_codec":"aac","audio_tracks":[{"channels":2,"codec":"mp4a.40.2","default":true,"index":0,"language":"eng","name":"English","title":"English"},{"channels":2,"codec":"mp4a.40.2","default":false,"index":1,"language":"ger","name":"German","title":"German"}],"container":"cmaf","default_quality":"auto","duration_ms":20021,"filename":"Clip (Remastered)","height":720,"mode":"packaged","qualities":[{"label":"Auto","name":"auto"},{"bitrate":1505267,"codec":"avc1.64001f","height":720,"id":"v1","label":"Medium (720p)","name":"v1","video_range":"SDR","width":1280},{"bitrate":706649,"codec":"avc1.64001e","height":480,"id":"v2","label":"Low (480p)","name":"v2","video_range":"SDR","width":854}],"reason":"pre-segmented CMAF on disk; served as static byte-range fetches with no request-time ffmpeg","subtitle_tracks":[{"format":"webvtt","hls":"hls/s0","id":"sub0","language":"eng","name":"English","path":"subs/0.vtt","title":"English"},{"forced":true,"format":"webvtt","hls":"hls/s1","id":"sub1","language":"eng","name":"English · Forced","path":"subs/1.vtt","title":"English · Forced"},{"format":"webvtt","hls":"hls/s2","id":"sub2","language":"ger","name":"German","path":"subs/2.vtt","title":"German"}],"video_codec":"avc1.64001f","width":1280}
+== /api/play/f0000000-0000-4000-8000-000000000001/info
+200
+Content-Type: application/json
+{"audio_codec":"aac","audio_tracks":[{"channels":2,"codec":"aac","default":true,"index":0,"language":"eng","name":"English","title":"English"},{"channels":2,"codec":"aac","index":1,"language":"ger","name":"German","title":"German"}],"container":"matroska,webm","default_quality":"high","duration_ms":20021,"encoder":"libx264","filename":"film.mkv","height":1080,"mode":"transcode","qualities":[{"label":"High (1080p)","name":"high"},{"label":"Medium (720p)","name":"medium"},{"label":"Low (480p)","name":"low"}],"reason":"The video is converted to H.264 and the audio to stereo AAC, because this device does not play HEVC.","subtitle_tracks":[],"video_codec":"hevc","width":1920}
+== /api/play/f0000000-0000-4000-8000-000000000001/master.m3u8?caps=avc,aac
+200
+Content-Type: application/vnd.apple.mpegurl
+Cache-Control: no-store
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="eng",DEFAULT=YES,AUTOSELECT=YES,URI="audio/0/index.m3u8?caps=avc,aac&lw=1"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="German",LANGUAGE="ger",DEFAULT=NO,AUTOSELECT=YES,URI="audio/1/index.m3u8?caps=avc,aac&lw=1"
+#EXT-X-STREAM-INF:BANDWIDTH=6660000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",VIDEO-RANGE=SDR,AUDIO="aud",NAME="High (1080p)"
+high/index.m3u8?caps=avc,aac&lw=1
+== /api/play/f0000000-0000-4000-8000-000000000001/high/index.m3u8?caps=avc,aac&lw=1
+200
+Content-Type: application/vnd.apple.mpegurl
+Cache-Control: no-store
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-TARGETDURATION:6
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MAP:URI="init.mp4?caps=avc,aac&lw=1"
+#EXTINF:6.000,
+0.m4s?caps=avc,aac&lw=1
+#EXTINF:6.000,
+1.m4s?caps=avc,aac&lw=1
+#EXTINF:6.000,
+2.m4s?caps=avc,aac&lw=1
+#EXTINF:2.021,
+3.m4s?caps=avc,aac&lw=1
+#EXT-X-ENDLIST
+== /api/play/f0000000-0000-4000-8000-000000000001/high/init.mp4?caps=avc,aac&lw=1
+200
+Content-Type: video/mp4
+Cache-Control: public, max-age=3600, immutable
+669 bytes 9b2ecd0d668eb1def990b2afb752f48d5b5b9609a4ac80bffdc2aa4f9dcab1f7
+== /api/play/f0000000-0000-4000-8000-000000000001/high/1.m4s?caps=avc,aac&lw=1
+200
+Content-Type: video/iso.segment
+Cache-Control: public, max-age=3600, immutable
+3288 bytes b4fc3c81f71d0424675915fa633475842c91d896f4c955ebdb2131e3474e468c
+== /api/play/f0000000-0000-4000-8000-000000000001/audio/1/1.m4s?caps=avc,aac&lw=1
+200
+Content-Type: video/iso.segment
+Cache-Control: public, max-age=3600, immutable
+5478 bytes 544dc7aa085921f972e3207c342a4e6f7ae354e68740c5b480e42e3cb0b207f0
+== /api/play/f0000000-0000-4000-8000-000000000001/subtitles/0.vtt
+200
+Content-Type: text/vtt; charset=utf-8
+Cache-Control: public, max-age=3600
+WEBVTT
+
+00:00:01.000 --> 00:00:02.000
+Hello.
+== /api/play/subs/side.vtt
+200
+Content-Type: text/vtt; charset=utf-8
+Cache-Control: public, max-age=31536000, immutable
+WEBVTT
+
+00:00:01.000 --> 00:00:02.000
+A line.
+== /api/play/subs/vob.sub
+200
+Content-Type: application/octet-stream
+Cache-Control: public, max-age=31536000, immutable
+pictures
+== /api/play/subs/out.vtt
+403
+Content-Type: text/plain; charset=utf-8
+subtitle path outside allowed roots
+== /api/play/subs/gone.vtt
+404
+Content-Type: text/plain; charset=utf-8
+subtitle file missing
+== /api/play/subs/styled.ass
+200
+Content-Type: text/x-ssa; charset=utf-8
+Cache-Control: private, max-age=31536000, immutable
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize
+Style: Default,Example Sans,48
+
+[Events]
+Format: Layer, Start, End, Style, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,{\fnExample Serif}A line.
+== /api/play/subs/beside.ass
+403
+Content-Type: text/plain; charset=utf-8
+the file is no file of its title's package
+== /api/play/fonts/font.ttf
+200
+Content-Type: font/ttf
+Cache-Control: private, max-age=86400
+a font
+== /api/play/fonts/outfont.ttf
+403
+Content-Type: text/plain; charset=utf-8
+the file is no file of its title's package
+== /api/play/f0000000-0000-4000-8000-000000000002/info
+500
+Content-Type: text/plain; charset=utf-8
+this file is stored outside the configured media root — check MEDIA_ROOT on chino-stream
+== /api/play/f0000000-0000-4000-8000-000000000002/master.m3u8?caps=avc,aac
+404
+Content-Type: text/plain; charset=utf-8
+this file is stored outside the configured media root — check MEDIA_ROOT on chino-stream
+log: source: asset path "{outside}/away.mkv" is outside the configured media root "{root}" — chino-stream cannot open it
+== /api/play/f0000000-0000-4000-8000-000000000002/high/1.m4s?caps=avc,aac
+404
+Content-Type: text/plain; charset=utf-8
+this file is stored outside the configured media root — check MEDIA_ROOT on chino-stream
+log: source: asset path "{outside}/away.mkv" is outside the configured media root "{root}" — chino-stream cannot open it
+== /api/play/f0000000-0000-4000-8000-000000000003/info
+404
+Content-Type: text/plain; charset=utf-8
+file missing on filesystem
+== /api/play/f0000000-0000-4000-8000-000000000003/master.m3u8?caps=avc,aac
+404
+Content-Type: text/plain; charset=utf-8
+source unavailable
+log: source: stat {root}/films/gone.mkv: no such file or directory
+== /api/play/f0000000-0000-4000-8000-000000000004/info
+500
+Content-Type: text/plain; charset=utf-8
+db: katalog-api {katalog}/api/v1/items/f0000000-0000-4000-8000-000000000004/asset: 500 boom
+log:  (serving the answer from 0001-01-01T00:00:00Z while it fails)
+log: resolve f0000000-0000-4000-8000-000000000004: katalog-api {katalog}/api/v1/items/f0000000-0000-4000-8000-000000000004/playback: 500 boom
+log: resolve f0000000-0000-4000-8000-000000000004: katalog-api {katalog}/api/v1/items/f0000000-0000-4000-8000-000000000004/playback: 500 boom
+== /api/play/f0000000-0000-4000-8000-000000000004/master.m3u8?caps=avc,aac
+404
+Content-Type: text/plain; charset=utf-8
+source unavailable
+log:  — on the fly
+log: resolve f0000000-0000-4000-8000-000000000004: katalog-api {katalog}/api/v1/items/f0000000-0000-4000-8000-000000000004/playback: 500 boom
+log: source: katalog-api {katalog}/api/v1/items/f0000000-0000-4000-8000-000000000004/asset: 500 boom
+== /api/play/f0000000-0000-4000-8000-000000000005/info
+404
+Content-Type: text/plain; charset=utf-8
+not playable: the original was retired and its package is missing
+== /api/play/f0000000-0000-4000-8000-000000000005/master.m3u8?caps=avc,aac
+404
+Content-Type: text/plain; charset=utf-8
+not playable: the original was retired and its package is missing
+log: source: not playable: the original was retired and its package is missing
+== /api/play/f0000000-0000-4000-8000-000000000005/v0/seg-00001.m4s
+404
+Content-Type: text/plain; charset=utf-8
+segment not found
+== /api/play/f0000000-0000-4000-8000-000000000006/info
+404
+Content-Type: text/plain; charset=utf-8
+no playback asset for item
+== /api/play/f0000000-0000-4000-8000-000000000006/master.m3u8?caps=avc,aac
+404
+Content-Type: text/plain; charset=utf-8
+source unavailable
+log: source: item has no playback asset
+== the live worker: /v1/init {"path":"{root}/films/film.mkv"}
+== the live worker: /v1/segment {"path":"{root}/films/film.mkv"}
+== the live worker: /v1/subtitle {"path":"{root}/films/film.mkv"}
