@@ -84,7 +84,8 @@ func refusedAway(t *testing.T, what string, w *httptest.ResponseRecorder) {
 	}
 }
 
-// secondRoot is a further media root beside the library's, with an original.
+// secondRoot is a further media root beside the library's, with an original and
+// the mark of its storage.
 func secondRoot(t *testing.T) (root, film string) {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -92,9 +93,7 @@ func secondRoot(t *testing.T) (root, film string) {
 		t.Fatal(err)
 	}
 	film = filepath.Join(root, "film.mkv")
-	if err := os.WriteFile(film, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeFiles(t, map[string]string{film: "", filepath.Join(root, storage.Mark): "{}"})
 	return root, film
 }
 
@@ -361,113 +360,121 @@ func TestAnEncodeOfARootThatStopsAnsweringIsEnded(t *testing.T) {
 	}
 }
 
-// With several roots the encodes of one take all of the pool's places but one.
-func TestEncodesOfOneRootLeaveAPlace(t *testing.T) {
-	near, far := t.TempDir(), t.TempDir()
+// The titles of one root get every place a pool has, as with one root, and
+// those of another still get one, whatever the first root's do with theirs. The
+// package store from before the library is the first root's.
+func TestOneRootHasAPoolsPlacesAndAnotherAPlaceBesides(t *testing.T) {
+	near, far, store := t.TempDir(), t.TempDir(), t.TempDir()
+	was := legacyPackageStore
+	legacyPackageStore = store
+	t.Cleanup(func() { legacyPackageStore = was })
 	nameRoots(t, near+":"+far, time.Second)
-	for _, warm := range []bool{false, true} {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
-		c, size := ctx, cap(ffmpegSlots)
-		if warm {
-			c, size = withWarmContext(ctx), cap(warmFFmpegSlots)
+	for _, pool := range []struct {
+		name string
+		size int
+		take func(ctx context.Context, path string) (func(), error)
+	}{
+		{"encodes", cap(ffmpegSlots), acquireFFmpegSlot},
+		{"warm encodes", cap(warmFFmpegSlots), func(ctx context.Context, path string) (func(), error) {
+			return acquireFFmpegSlot(withWarmContext(ctx), path)
+		}},
+		{"copies", cap(copySlots), func(ctx context.Context, path string) (func(), error) { return acquireCopySlot(ctx, path, false) }},
+		{"copies ahead", cap(copyPrefetchSlots), func(ctx context.Context, path string) (func(), error) {
+			return acquireCopySlot(ctx, path, true)
+		}},
+	} {
+		take := func(folder string) (func(), bool) {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			release, err := pool.take(ctx, filepath.Join(folder, "film.mkv"))
+			return release, err == nil
 		}
-		var releases []func()
-		for range size - 1 {
-			release, err := acquireFFmpegSlot(c, filepath.Join(far, "film.mkv"))
-			if err != nil {
-				t.Fatal(err)
+		for _, first := range []string{near, far} {
+			second := map[string]string{near: far, far: near}[first]
+			var held []func()
+			for i := range pool.size {
+				folder := first
+				if first == near && i == 0 {
+					folder = store
+				}
+				release, ok := take(folder)
+				if !ok {
+					t.Fatalf("%s: %d of %d places for one root", pool.name, i, pool.size)
+				}
+				held = append(held, release)
 			}
-			releases = append(releases, release)
-		}
-		if release, err := acquireFFmpegSlot(c, filepath.Join(far, "other.mkv")); err == nil {
-			release()
-			t.Errorf("warm %v: one root took every place", warm)
-		}
-		if release, err := acquireFFmpegSlot(withoutDeadline(c), filepath.Join(near, "film.mkv")); err != nil {
-			t.Errorf("warm %v: the other root: %v", warm, err)
-		} else {
-			release()
-		}
-		for _, release := range releases {
-			release()
+			if release, ok := take(first); ok {
+				release()
+				t.Errorf("%s: one root holds more than the pool has", pool.name)
+			}
+			if release, ok := take(second); !ok {
+				t.Errorf("%s: the other root has no place", pool.name)
+			} else {
+				release()
+			}
+			for _, release := range held {
+				release()
+			}
 		}
 	}
 }
 
-// And the slots copy segments are made in.
-func TestCopiesOfOneRootLeaveAPlace(t *testing.T) {
-	near, far := t.TempDir(), t.TempDir()
-	nameRoots(t, near+":"+far, time.Second)
-	for _, background := range []bool{false, true} {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
-		size := cap(copySlots)
-		if background {
-			size = cap(copyPrefetchSlots)
-		}
-		var releases []func()
-		for range size - 1 {
-			release, err := acquireCopySlot(ctx, filepath.Join(far, "film.mkv"), background)
-			if err != nil {
-				t.Fatal(err)
-			}
-			releases = append(releases, release)
-		}
-		if release, err := acquireCopySlot(ctx, filepath.Join(far, "other.mkv"), background); err == nil {
-			release()
-			t.Errorf("background %v: one root took every slot", background)
-		}
-		if release, err := acquireCopySlot(context.Background(), filepath.Join(near, "film.mkv"), background); err != nil {
-			t.Errorf("background %v: the other root: %v", background, err)
-		} else {
-			release()
-		}
-		for _, release := range releases {
-			release()
-		}
-	}
-}
-
-// withoutDeadline is c with its values and no deadline.
-func withoutDeadline(c context.Context) context.Context { return context.WithoutCancel(c) }
-
-// So do the subtitle jobs: one of another root has its turn while those of a
-// hung one wait for theirs.
-func TestSubtitleJobsOfOneRootLeaveAPlace(t *testing.T) {
+// So have the subtitle jobs.
+func TestSubtitleJobsOfOneRootLeaveAnotherItsPlace(t *testing.T) {
 	near, far := t.TempDir(), t.TempDir()
 	nameRoots(t, near+":"+far, time.Second)
 	s := NewSubtitleJobs()
 	t.Cleanup(s.Close)
 	held := make(chan struct{})
 	t.Cleanup(func() { close(held) })
-	var began sync.Map
-	job := func(source string) {
+	var mu sync.Mutex
+	began := map[string]bool{}
+	running := func(names ...string) func() bool {
+		return func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, name := range names {
+				if !began[name] {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	for _, source := range []string{filepath.Join(far, "a"), filepath.Join(far, "b"), filepath.Join(far, "c"), filepath.Join(near, "d"),
+		filepath.Join(near, "e")} {
 		s.job(subtitleWork{file: filepath.Join(near, "cache", source), source: source, label: source, atOnce: 2, limit: time.Minute,
-			make: func(context.Context) error { began.Store(source, true); <-held; return nil }})
+			make: func(context.Context) error {
+				mu.Lock()
+				began[filepath.Base(source)] = true
+				mu.Unlock()
+				<-held
+				return nil
+			}})
 	}
-	for _, source := range []string{filepath.Join(far, "a"), filepath.Join(far, "b"), filepath.Join(near, "c")} {
-		job(source)
-	}
-	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		if _, ok := began.Load(filepath.Join(near, "c")); ok {
-			break
-		}
-		if time.Now().After(end) {
-			t.Fatal("the other root's job waits for the hung root's")
-		}
-	}
-	if _, ok := began.Load(filepath.Join(far, "b")); ok {
-		t.Error("a second job of the root had its turn")
+	eventually(t, "both places of one root and the other's", running("a", "b", "d"))
+	time.Sleep(20 * time.Millisecond)
+	if running("c")() || running("e")() {
+		t.Error("more jobs run than there are places")
 	}
 }
 
-// The one index builder leaves a root that does not answer alone.
+// eventually waits until ok, at most five seconds.
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%s: not within 5 s", what)
+		}
+	}
+}
+
+// The one index builder leaves a root that is away alone.
 func TestBackgroundWorkLeavesAHungRootAlone(t *testing.T) {
 	captureLog(t)
 	l := stageLibrary(t)
 	other, film := secondRoot(t)
-	m := nameRoots(t, l.root+":"+other, 250*time.Millisecond)
+	m := nameRoots(t, l.root+":"+other, 100*time.Millisecond)
 	h := &HLSHandler{Packages: l.packages}
 	built := 0
 	build := func() { h.runCopyJob(copyScanJob{path: film, passPlan: func() { built++ }}) }
@@ -476,6 +483,7 @@ func TestBackgroundWorkLeavesAHungRootAlone(t *testing.T) {
 	if _, err := statMedia(film); err == nil {
 		t.Fatal("the root answers")
 	}
+	eventually(t, "the root is away", func() bool { return storage.Away(film) })
 	build()
 	if built != 1 {
 		t.Errorf("built %d times, want once: before the root hung", built)
@@ -607,8 +615,7 @@ func TestAMediaFileWhoseRootStopsBeforeTheBodyIsRefused(t *testing.T) {
 				<-held
 			}
 		}))
-		// A file of its own each time: one with a call that hangs is refused
-		// its next one at once.
+		// A file of its own each time, with a read of its own.
 		again := filepath.Join(root, "b"+strconv.Itoa(i)+".sup")
 		if err := os.Link(file, again); err != nil {
 			t.Fatal(err)
@@ -630,8 +637,8 @@ func TestAMediaFileWhoseRootStopsBeforeTheBodyIsRefused(t *testing.T) {
 	}
 }
 
-// What is read before the answer is begun is not read again: a file costs its
-// open and one call for every 32 KiB of the body asked for.
+// With several roots a file is read whole before its answer is begun, its open
+// and a read, and kept: the next request, and any part of it, costs no read.
 func TestAMediaFileIsReadOnce(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "a.sup")
@@ -651,9 +658,10 @@ func TestAMediaFileIsReadOnce(t *testing.T) {
 		body  []byte
 		calls int32
 	}{
-		{"", content, 1 + 4},
-		{"bytes=50000-50009", content[50000:50010], 1 + 1},
-		{"bytes=-10", content[len(content)-10:], 1 + 1},
+		{"", content, 1 + 1},
+		{"", content, 0},
+		{"bytes=50000-50009", content[50000:50010], 0},
+		{"bytes=-10", content[len(content)-10:], 0},
 	} {
 		calls.Store(0)
 		req := httptest.NewRequest(http.MethodGet, "/a.sup", nil)
@@ -669,46 +677,84 @@ func TestAMediaFileIsReadOnce(t *testing.T) {
 	}
 }
 
-// A root emptied in the middle of a session is not away either: what is gone is
-// answered as missing.
-func TestARootEmptiedUnderASessionIsAMissingFile(t *testing.T) {
+// A further root whose mark is gone is not there, whatever its folder says of
+// its files: a package under it is refused, before a session and in the middle
+// of one, and served again with the mark back. With the mark there a missing
+// file is missing; and so it is under the first root, which has none.
+func TestAPackageOfARootThatIsNotThereIsRefused(t *testing.T) {
 	captureLog(t)
-	l := stageLibrary(t)
-	other, _ := secondRoot(t)
-	nameRoots(t, l.root+":"+other, time.Second)
-	h := &HLSHandler{Catalog: catalog.New(l.katalog.srv.URL), Packages: l.packages, MediaRoot: l.root + ":" + other}
-	base := "/api/play/" + libItem + "/"
-	if w := get(h, base+"v0/seg-00001.m4s"); w.Code != 200 {
-		t.Fatalf("%d %q", w.Code, w.Body)
-	}
-	if err := os.RemoveAll(l.item); err != nil {
-		t.Fatal(err)
-	}
-	if w := get(h, base+"v0/seg-00002.m4s"); w.Code != 404 {
-		t.Errorf("%d %q, want 404", w.Code, w.Body)
+	first, _ := secondRoot(t)
+	for _, tc := range []struct {
+		name    string
+		further bool
+		mark    bool
+		want    int
+	}{{"a further root", true, false, 503}, {"a further root with its mark", true, true, 404}, {"the first root", false, false, 404}} {
+		for _, started := range []bool{true, false} {
+			l := stageLibrary(t)
+			mark := filepath.Join(l.root, storage.Mark)
+			roots := l.root + ":" + first
+			if tc.further {
+				roots = first + ":" + l.root
+			}
+			nameRoots(t, roots, time.Second)
+			// The title keeps no original: the catalog has no asset of it.
+			h := &HLSHandler{Catalog: catalog.New(l.katalog.srv.URL), Packages: l.packages, MediaRoot: roots}
+			ask := func(route string) *httptest.ResponseRecorder { return get(h, "/api/play/"+libItem+"/"+route) }
+			if started {
+				for _, route := range []string{"master.m3u8" + awayCaps, "v0/seg-00001.m4s"} {
+					if w := ask(route); w.Code != 200 { // a healthy root's mark is not looked for
+						t.Fatalf("%s: %s: %d %q", tc.name, route, w.Code, w.Body)
+					}
+				}
+			}
+			// The volume goes: its folder is there, and empty.
+			away := l.root + "-away"
+			if err := os.Rename(filepath.Join(l.root, "movies"), away); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(away) })
+			if tc.mark {
+				writeFiles(t, map[string]string{mark: "{}"})
+			}
+			for _, route := range []string{"master.m3u8" + awayCaps, "v0/playlist.m3u8", "v0/seg-00001.m4s", "v0/seg-00002.m4s", "a1/seg-00001.m4s"} {
+				w := ask(route)
+				if w.Code != tc.want {
+					t.Errorf("%s, started %v: %s: %d %q, want %d", tc.name, started, route, w.Code, w.Body, tc.want)
+				} else if tc.want == 503 {
+					refusedAway(t, tc.name+": "+route, w)
+				}
+			}
+			if tc.want == 503 {
+				if err := os.Rename(away, filepath.Join(l.root, "movies")); err != nil {
+					t.Fatal(err)
+				}
+				eventuallyServed(t, tc.name, func() *httptest.ResponseRecorder { return ask("v0/seg-00002.m4s") }, "")
+			}
+		}
 	}
 }
 
-// A root that is not there, empty, or holds another storage's mark is not one
-// that is away: its titles are missing files, as before, and another root's
-// play.
-func TestARootThatIsMissingOrEmptyIsAMissingFile(t *testing.T) {
+// So is an original, whether the root's folder is missing or empty, while
+// another root's titles play.
+func TestAnOriginalOfARootThatIsNotThereIsRefused(t *testing.T) {
 	captureLog(t)
 	l := stageLibrary(t)
 	empty, _ := filepath.EvalSymlinks(t.TempDir())
-	other, _ := filepath.EvalSymlinks(t.TempDir())
-	if err := os.WriteFile(filepath.Join(other, ".storage.json"), []byte(`{"storage":"another"}`), 0o644); err != nil {
+	marked, film := secondRoot(t)
+	if err := os.Remove(film); err != nil {
 		t.Fatal(err)
 	}
-	for name, root := range map[string]string{"missing": filepath.Join(empty, "unmounted"), "empty": empty,
-		"another storage's mark": other} {
-		roots := l.root + ":" + root
+	for name, tc := range map[string]struct {
+		root string
+		want int
+	}{"missing": {filepath.Join(empty, "unmounted"), 503}, "empty": {empty, 503}, "with its mark": {marked, 404}} {
+		roots := l.root + ":" + tc.root
 		nameRoots(t, roots, time.Second)
-		cache := t.TempDir()
-		noPackage := newFakeLibrary(t).resolver()
-		h := &HLSHandler{Catalog: fakeKatalog(t, filepath.Join(root, "film.mkv")), Packages: noPackage, MediaRoot: roots, CacheDir: cache}
-		if w := get(h, "/api/play/i1/master.m3u8"+awayCaps); w.Code != 404 {
-			t.Errorf("%s: %d %q, want 404", name, w.Code, w.Body)
+		h := &HLSHandler{Catalog: fakeKatalog(t, filepath.Join(tc.root, "film.mkv")), Packages: newFakeLibrary(t).resolver(), MediaRoot: roots,
+			CacheDir: t.TempDir()}
+		if w := get(h, "/api/play/i1/master.m3u8"+awayCaps); w.Code != tc.want {
+			t.Errorf("%s: %d %q, want %d", name, w.Code, w.Body, tc.want)
 		}
 		packaged := &HLSHandler{Packages: l.packages, MediaRoot: roots}
 		if w := get(packaged, "/api/play/"+libItem+"/v0/seg-00001.m4s"); w.Code != 200 {
