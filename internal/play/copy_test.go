@@ -63,8 +63,7 @@ func copyHandler(t *testing.T, root, file, ffmpegBin, ffprobe string) *HLSHandle
 	t.Helper()
 	h := &HLSHandler{Catalog: fakeKatalog(t, file), MediaRoot: root, FFmpegBin: ffmpegBin, FFprobeBin: ffprobe, CacheDir: t.TempDir(),
 		TranscodePreset: "ultrafast"}
-	quiesce(t, h)
-	return h
+	return ownHLS(t, h)
 }
 
 // packetMD5s are the MD5s of a stream's packets as ffmpeg's demuxer reads
@@ -526,7 +525,7 @@ func TestStreamCopyOfAFileWithoutAnIndex(t *testing.T) {
 	// A restart: the index is read back from the cache, not made again.
 	persisted := testutil.ToFloat64(metrics.CopyIndexes.WithLabelValues("persisted"))
 	again := &HLSHandler{Catalog: h.Catalog, MediaRoot: root, FFmpegBin: h.FFmpegBin, FFprobeBin: ffprobe, CacheDir: h.CacheDir}
-	quiesce(t, again)
+	ownHLS(t, again)
 	if m := get(again, "/api/play/i1/master.m3u8"+caps); !strings.Contains(m.Body.String(), "video/index.m3u8") {
 		t.Fatalf("the master after a restart:\n%s", m.Body)
 	}

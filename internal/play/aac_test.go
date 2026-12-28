@@ -92,6 +92,7 @@ func TestAudioWindowEncodesWithTheDetectedEncoder(t *testing.T) {
 		CacheDir:   t.TempDir(),
 		AACEncoder: "aac",
 	}
+	ownHLS(t, h)
 	if w := get(h, "/api/play/i1/audio/0/init.mp4"); w.Code != 200 || w.Body.String() != "init" {
 		t.Fatalf("audio init: %d %q", w.Code, w.Body)
 	}
@@ -129,6 +130,7 @@ func TestAudioRenditionWithRealFFmpeg(t *testing.T) {
 		CacheDir:   t.TempDir(),
 		AACEncoder: enc,
 	}
+	ownHLS(t, h)
 	var media []byte
 	for _, leaf := range []string{"init.mp4", "0.m4s", "1.m4s"} {
 		w := get(h, "/api/play/i1/audio/0/"+leaf)

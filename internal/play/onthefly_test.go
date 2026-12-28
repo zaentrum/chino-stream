@@ -37,8 +37,8 @@ func retiredLibrary(t *testing.T, ffmpegBin string) (*library, *HLSHandler, *Han
 	t.Helper()
 	l := stageLibrary(t)
 	cache := t.TempDir()
-	hls := &HLSHandler{Catalog: noAsset(t), Packages: l.packages, FFmpegBin: ffmpegBin, CacheDir: cache, TranscodePreset: "veryfast"}
-	play := &Handler{Catalog: hls.Catalog, Packages: l.packages, FFmpegBin: ffmpegBin, CacheDir: cache}
+	hls := ownHLS(t, &HLSHandler{Catalog: noAsset(t), Packages: l.packages, FFmpegBin: ffmpegBin, CacheDir: cache, TranscodePreset: "veryfast"})
+	play := ownPlay(t, &Handler{Catalog: hls.Catalog, Packages: l.packages, FFmpegBin: ffmpegBin, CacheDir: cache})
 	return l, hls, play
 }
 
@@ -465,6 +465,7 @@ func TestAWindowIsTranscodedFromARealPackage(t *testing.T) {
 	f.setItem(catalog.Playback{ItemID: mediaItem, Package: &catalog.PackageRef{VersionID: mediaVersion, Dir: dir, Record: "package.json"}})
 	h := &HLSHandler{Catalog: noAsset(t), Packages: f.resolver(), FFmpegBin: ffmpeg, CacheDir: t.TempDir(),
 		TranscodePreset: "ultrafast", AACEncoder: aac}
+	ownHLS(t, h)
 	for seg := 0; seg < 4; seg++ {
 		if w := get(h, "/api/play/"+mediaItem+"/high/"+itoa(seg)+".m4s?caps=avc,aac"); w.Code != 200 || w.Body.Len() == 0 {
 			t.Fatalf("video segment %d: %d %.80q", seg, w.Code, w.Body)

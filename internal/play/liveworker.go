@@ -373,6 +373,7 @@ type liveReadiness struct {
 	at       time.Time
 	ok       bool
 	checking chan struct{}
+	wg       sync.WaitGroup // the check under way (tests wait for it)
 }
 
 // Ready says whether the worker answers /readyz with 200, as it did within
@@ -390,7 +391,9 @@ func (lw *LiveWorker) Ready(ctx context.Context) bool {
 	if done == nil {
 		done = make(chan struct{})
 		r.checking = done
+		r.wg.Add(1)
 		go func() {
+			defer r.wg.Done()
 			cctx, cancel := context.WithTimeout(context.Background(), lw.grace)
 			defer cancel()
 			status, err := lw.client.GetJSON(cctx, "/readyz", nil)
@@ -421,6 +424,7 @@ func (lw *LiveWorker) Ready(ctx context.Context) bool {
 type liveFlights struct {
 	mu sync.Mutex
 	m  map[string]*liveFlight
+	wg sync.WaitGroup // the jobs under way (tests wait for them)
 }
 
 // liveFlight is one job under way.
@@ -455,7 +459,9 @@ func (fs *liveFlights) join(key, priority string, detached bool, run func(ctx co
 		fs.m = map[string]*liveFlight{}
 	}
 	fs.m[key] = f
+	fs.wg.Add(1)
 	go func() {
+		defer fs.wg.Done()
 		defer cancel()
 		err := run(ctx)
 		fs.mu.Lock()

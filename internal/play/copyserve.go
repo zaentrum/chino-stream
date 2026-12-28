@@ -915,7 +915,11 @@ func (h *HLSHandler) ensureCopySegment(ctx context.Context, src *source, ix *str
 		return m.seg, m.err
 	}
 	// Refused, the request leaves it to be made for the next one.
-	go makeIt()
+	h.copyWork.Add(1)
+	go func() {
+		defer h.copyWork.Done()
+		makeIt()
+	}()
 	return m.wait(ctx)
 }
 
@@ -1049,7 +1053,7 @@ func (h *HLSHandler) warmCopySession(src *source, ix *streamcopy.Index, plan onT
 	if strings.HasPrefix(start.rendition, surroundPrefix) {
 		channels = 6
 	}
-	goWarm(func() {
+	h.warm(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		if err := h.ensureAudioWindowCh(withWarmContext(ctx), src, idx, seg/windowSize, seg, channels); err != nil {

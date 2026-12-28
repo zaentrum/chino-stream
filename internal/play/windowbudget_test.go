@@ -35,7 +35,7 @@ func audioHandler(t *testing.T, ffmpegBin string, now *time.Time) *HLSHandler {
 		CacheDir:   t.TempDir(),
 	}
 	h.windowFails.now = func() time.Time { return *now }
-	return h
+	return ownHLS(t, h)
 }
 
 // Two failed runs give a window up: the next request answers 404 at once
@@ -147,6 +147,7 @@ if [ "$n" -eq 1 ]; then printf 'seg1-run1' > "$out/seg_1.m4s"; fi`)
 		FFprobeBin: probeFFprobe(t, strings.Replace(audioOnly, `"9.0"`, `"15.0"`, 1)),
 		CacheDir:   t.TempDir(),
 	}
+	ownHLS(t, h)
 
 	if w := get(h, "/api/play/i1/audio/0/2.m4s"); w.Code != 404 {
 		t.Fatalf("seg 2 never lands: %d %q, want 404", w.Code, w.Body)
@@ -195,7 +196,7 @@ func TestWindowFailuresCheck(t *testing.T) {
 // The cache sweeper also drops failure records past their cooldown.
 func TestSweepPrunesVoidFailureRecords(t *testing.T) {
 	now := time.Now()
-	h := &HLSHandler{CacheDir: t.TempDir()}
+	h := ownHLS(t, &HLSHandler{})
 	h.windowFails.now = func() time.Time { return now }
 	h.windowFails.fail("i1/high/0", "x")
 	now = now.Add(windowRetryCooldown)
@@ -219,6 +220,7 @@ func TestVideoWindowGivenUpAnswers404(t *testing.T) {
 		CacheDir:        t.TempDir(),
 		TranscodePreset: "veryfast",
 	}
+	ownHLS(t, h)
 	for i, want := range []int{502, 502, 404, 404} {
 		if w := get(h, "/api/play/i1/high/init.mp4"); w.Code != want {
 			t.Fatalf("request %d: %d %q, want %d", i+1, w.Code, w.Body, want)

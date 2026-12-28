@@ -133,12 +133,13 @@ func TestLC4AnOriginalIsOpenedUnderEachRoot(t *testing.T) {
 	} {
 		c := fakeKatalog(t, at(path))
 		hls := &HLSHandler{Catalog: c, MediaRoot: roots, FFprobeBin: probe, FFmpegBin: fakeBin(t, "ffmpeg", "echo WEBVTT"), CacheDir: t.TempDir()}
+		ownHLS(t, hls)
 		src, err := hls.resolveSource(context.Background(), "i1", "", "")
 		if opened && (err != nil || src.file != at(path)) || !opened && err == nil {
 			t.Errorf("%s: source %+v, %v", path, src, err)
 		}
 
-		h := &Handler{Catalog: c, MediaRoot: roots, FFprobeBin: probe, FFmpegBin: hls.FFmpegBin, CacheDir: hls.CacheDir, HLS: hls}
+		h := ownPlay(t, &Handler{Catalog: c, MediaRoot: roots, FFprobeBin: probe, FFmpegBin: hls.FFmpegBin, CacheDir: hls.CacheDir, HLS: hls})
 		r := chi.NewRouter()
 		r.Get("/api/play/{itemId}/info", h.Info)
 		r.Get("/api/play/{itemId}/subs/{streamIndex}.vtt", h.EmbeddedSubtitle)

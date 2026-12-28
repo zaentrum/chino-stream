@@ -854,7 +854,7 @@ func TestAnMP4TheReaderCannotReadIsNotOfferedUntried(t *testing.T) {
 	root, src := mediaFile(t, "film.mp4")
 	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFmpegBin: fakeBin(t, "ffmpeg", "exit 1"),
 		FFprobeBin: probeFFprobe(t, probeJSON("mov,mp4,m4a,3gp,3g2,mj2", "h264", 1280, 720, "aac", 2, 2_000_000)), CacheDir: t.TempDir()}
-	quiesce(t, h)
+	ownHLS(t, h)
 	if uri := copyOffered(t, h); uri != "" {
 		t.Errorf("the master offers %s", uri)
 	}

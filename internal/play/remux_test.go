@@ -87,7 +87,7 @@ func TestLiveStreamCopyIsRemuxedInGo(t *testing.T) {
 			state := t.TempDir()
 			h := &HLSHandler{Catalog: fakeKatalog(t, file), MediaRoot: root, FFmpegBin: windowFFmpeg(t, state, 99, 0, "no ffmpeg here"),
 				FFprobeBin: ffprobe, CacheDir: t.TempDir(), Live: fw.live(LiveWorkerOn)}
-			quiesce(t, h)
+			ownHLS(t, h)
 			const q = "?caps=avc,aac&lw=1"
 
 			master := get(h, "/api/play/i1/master.m3u8?caps=avc,aac")
@@ -104,6 +104,7 @@ func TestLiveStreamCopyIsRemuxedInGo(t *testing.T) {
 			}
 			if !fragmented {
 				off := &HLSHandler{Catalog: h.Catalog, MediaRoot: root, FFmpegBin: ffmpeg, FFprobeBin: ffprobe, CacheDir: t.TempDir()}
+				ownHLS(t, off)
 				want := get(off, "/api/play/i1/copy/index.m3u8?caps=avc,aac").Body.String()
 				if got := strings.ReplaceAll(pl.Body.String(), "&lw=1", ""); got != want {
 					t.Errorf("the live playlist:\n%s\nthe ffmpeg path's:\n%s", got, want)
@@ -203,7 +204,7 @@ func TestCopyRemuxPlanIsTheFFmpegPaths(t *testing.T) {
 	if ix, err := sourceCopyIndex(&source{key: "ts", file: ts, probe: &tsProbe}); isoBMFF(tsProbe.Container) || ix != nil || err != nil {
 		t.Errorf("an MPEG-TS original (%s) is stream-copied (%v)", tsProbe.Container, err)
 	}
-	on := &HLSHandler{CacheDir: t.TempDir(), Live: &LiveWorker{mode: LiveWorkerOn}}
+	on := ownHLS(t, &HLSHandler{Live: &LiveWorker{mode: LiveWorkerOn}})
 	caps := ParseCaps("avc,aac")
 	if p := on.planOnTheFly(context.Background(), &source{key: "ts", file: ts, probe: &tsProbe}, caps, ""); p.mode != "transcode" {
 		t.Errorf("an MPEG-TS original on the live pipeline: %s", p.mode)
@@ -229,7 +230,7 @@ func TestLiveShadowChecksTheRemuxesAgainstFFmpeg(t *testing.T) {
 	f.setItem(catalog.Playback{ItemID: mediaItem, Package: &catalog.PackageRef{VersionID: mediaVersion, Dir: mediaDir(t), Record: "package.json"}})
 	ph := &HLSHandler{Catalog: noAsset(t), Packages: f.resolver(), FFmpegBin: ffmpeg, CacheDir: t.TempDir(), TranscodePreset: "ultrafast",
 		AACEncoder: aac, Live: fw.live(LiveWorkerShadow)}
-	quiesce(t, ph)
+	ownHLS(t, ph)
 	audioOK := testutil.ToFloat64(metrics.LiveWorkerShadow.WithLabelValues("package-audio", "ok"))
 	for k := 0; k < 3; k++ {
 		if w := get(ph, "/api/play/"+mediaItem+"/audio/0/"+strconv.Itoa(k)+".m4s"); w.Code != 200 {

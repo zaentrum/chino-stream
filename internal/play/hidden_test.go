@@ -338,8 +338,7 @@ func TestAWindowLeavesOutTheHiddenPictures(t *testing.T) {
 			if err != nil || n != c.hidden || from != int64(c.hidden) {
 				t.Fatalf("hidden pictures: %d from %d, %v; want %d", n, from, err, c.hidden)
 			}
-			h := &HLSHandler{CacheDir: t.TempDir(), FFmpegBin: ffmpeg, TranscodePreset: "ultrafast"}
-			t.Cleanup(func() { waitProductions(t, h) })
+			h := ownHLS(t, &HLSHandler{FFmpegBin: ffmpeg, TranscodePreset: "ultrafast"})
 			if err := h.ensureVideoWindow(context.Background(), src, "high", QualityLadder["high"], 0, 1, 0); err != nil {
 				t.Fatal(err)
 			}
@@ -368,7 +367,7 @@ func TestAHiddenStartIsLeftOutForNVENCToo(t *testing.T) {
 	state := t.TempDir()
 	h := &HLSHandler{CacheDir: t.TempDir(), FFmpegBin: windowFFmpeg(t, state, 0, 2, ""), TranscodePreset: "veryfast",
 		UseNVENC: true, NVENCPreset: "p4", NVENCCQ: "23"}
-	t.Cleanup(func() { waitProductions(t, h) })
+	ownHLS(t, h)
 	if err := h.ensureVideoWindow(context.Background(), src, "high", QualityLadder["high"], 0, 0, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -386,8 +385,7 @@ func TestOnlyTheFirstWindowLeavesOutHiddenPictures(t *testing.T) {
 	clip := cutClip{codec: "libx264", num: 25, den: 1, hidden: 39, shown: 1800, gop: 50}
 	src := clip.stage(t, ffmpeg, t.TempDir())
 	state := t.TempDir()
-	h := &HLSHandler{CacheDir: t.TempDir(), FFmpegBin: windowFFmpeg(t, state, 0, 10, ""), TranscodePreset: "veryfast"}
-	t.Cleanup(func() { waitProductions(t, h) })
+	h := ownHLS(t, &HLSHandler{FFmpegBin: windowFFmpeg(t, state, 0, 10, ""), TranscodePreset: "veryfast"})
 	for window, want := range []struct{ ss, vf, rate string }{
 		{"0", clip.trim() + "format=yuv420p", "25/1"},
 		{"60", "format=yuv420p", ""},
@@ -455,7 +453,7 @@ func TestAFirstSegmentThatCannotBeReadOrShowsNothing(t *testing.T) {
 				t.Errorf("error %v", err)
 			}
 			state := t.TempDir()
-			h := &HLSHandler{CacheDir: t.TempDir(), FFmpegBin: windowFFmpeg(t, state, 0, 2, ""), TranscodePreset: "veryfast"}
+			h := ownHLS(t, &HLSHandler{FFmpegBin: windowFFmpeg(t, state, 0, 2, ""), TranscodePreset: "veryfast"})
 			if err := h.ensureVideoWindow(context.Background(), src, "high", QualityLadder["high"], 0, 0, 0); err != nil {
 				t.Fatal(err)
 			}
@@ -478,7 +476,7 @@ func TestAFirstSegmentThatCannotBeReadOrShowsNothing(t *testing.T) {
 			return open(path)
 		}
 		state := t.TempDir()
-		h := &HLSHandler{CacheDir: t.TempDir(), FFmpegBin: windowFFmpeg(t, state, 0, 2, ""), TranscodePreset: "veryfast"}
+		h := ownHLS(t, &HLSHandler{FFmpegBin: windowFFmpeg(t, state, 0, 2, ""), TranscodePreset: "veryfast"})
 		err := h.ensureVideoWindow(context.Background(), src, "high", QualityLadder["high"], 0, 0, 0)
 		if !errors.Is(err, errStorageRead) || len(ffmpegRuns(t, state)) != 0 {
 			t.Errorf("error %v, %d ffmpeg runs", err, len(ffmpegRuns(t, state)))
@@ -500,8 +498,7 @@ func TestARenditionWithoutHiddenPictures(t *testing.T) {
 				t.Fatalf("hidden pictures: %d, %v", n, err)
 			}
 			state := t.TempDir()
-			h := &HLSHandler{CacheDir: t.TempDir(), FFmpegBin: windowFFmpeg(t, state, 0, 2, ""), TranscodePreset: "veryfast"}
-			t.Cleanup(func() { waitProductions(t, h) })
+			h := ownHLS(t, &HLSHandler{FFmpegBin: windowFFmpeg(t, state, 0, 2, ""), TranscodePreset: "veryfast"})
 			if err := h.ensureVideoWindow(context.Background(), src, "high", QualityLadder["high"], 0, 0, 0); err != nil {
 				t.Fatal(err)
 			}

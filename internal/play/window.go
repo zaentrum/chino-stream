@@ -79,6 +79,7 @@ type productions struct {
 	m  map[string]*production
 	// idle is windowIdle unless set (tests shorten it).
 	idle time.Duration
+	wg   sync.WaitGroup // the productions under way (tests wait for them)
 }
 
 // installed notes a file of the window installed, or a segment the run has
@@ -230,7 +231,9 @@ func (h *HLSHandler) joinWindow(ctx context.Context, id, kind, key string, seg i
 		ws.m = map[string]*production{}
 	}
 	ws.m[id] = p
+	ws.wg.Add(1)
 	go func() {
+		defer ws.wg.Done()
 		defer cancel()
 		err := h.produceWindow(pctx, kind, key, seg, ready,
 			func() (string, error) { return transcode(pctx, p.installed) }, invalidate)

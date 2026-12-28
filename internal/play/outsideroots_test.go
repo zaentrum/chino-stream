@@ -68,7 +68,8 @@ echo '{"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height
 	cache := t.TempDir()
 	hls := &HLSHandler{Catalog: c, Packages: l.packages, MediaRoot: roots, FFmpegBin: ffmpeg, FFprobeBin: ffprobe,
 		CacheDir: cache, TranscodePreset: "veryfast"}
-	h := &Handler{Catalog: c, Packages: l.packages, MediaRoot: roots, FFmpegBin: ffmpeg, FFprobeBin: ffprobe, CacheDir: cache}
+	ownHLS(t, hls)
+	h := ownPlay(t, &Handler{Catalog: c, Packages: l.packages, MediaRoot: roots, FFmpegBin: ffmpeg, FFprobeBin: ffprobe, CacheDir: cache})
 	r := chi.NewRouter()
 	r.Route("/api/play/{itemId}", func(r chi.Router) {
 		r.Get("/info", h.Info)

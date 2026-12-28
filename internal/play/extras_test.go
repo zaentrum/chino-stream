@@ -41,6 +41,7 @@ func extraURL(item, extra, route string) string {
 func TestExtraMasterIsTheClientsShareOfItsLadder(t *testing.T) {
 	h := &HLSHandler{Packages: usePackages(t, filepath.Join("testdata", "packages")),
 		CacheDir: t.TempDir(), FFmpegBin: fakeBin(t, "ffmpeg", "exit 1")}
+	ownHLS(t, h)
 	captureLog(t)
 	const query = "?stream=dXNlci0xfDE3OTEwNjI5NDM.c2ln&caps=avc,aac"
 	w := get(h, extraURL(pkgStereoLadder, extraTrailer, "master.m3u8"+query))

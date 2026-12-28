@@ -388,6 +388,7 @@ func TestAnExtraServesANativePlayerEachGroup(t *testing.T) {
 	f.setExtra(catalog.ExtraPlayback{ExtraID: extra, ItemID: unionItem, Dir: dir, Record: "package.json"})
 	h := &HLSHandler{Catalog: noAsset(t), Packages: f.resolver(), FFmpegBin: windowFFmpeg(t, t.TempDir(), 0, 4, ""),
 		CacheDir: t.TempDir(), TranscodePreset: "veryfast"}
+	ownHLS(t, h)
 	for _, tc := range []struct {
 		caps     string
 		media    []string

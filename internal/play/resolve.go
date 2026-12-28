@@ -81,6 +81,8 @@ type Resolver struct {
 	complete sync.Map // map[string]struct{}
 
 	ids packagedIDs
+
+	lookups sync.WaitGroup // those under way (tests wait for them)
 }
 
 // NewResolver is a Resolver asking c.
@@ -176,7 +178,9 @@ func startLookup[T any](r *Resolver, e *resolved[T], key string, fetch func(cont
 	}
 	done := make(chan struct{})
 	e.fetching = done
+	r.lookups.Add(1)
 	go func() {
+		defer r.lookups.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
 		defer cancel()
 		v, err := fetch(ctx)
@@ -429,7 +433,11 @@ func (r *Resolver) PackagedIDs() []string {
 	defer c.mu.Unlock()
 	if (c.val == nil || r.clock().Sub(c.at) >= packagedIDsTTL) && !c.refreshing {
 		c.refreshing = true
-		go r.refreshPackagedIDs()
+		r.lookups.Add(1)
+		go func() {
+			defer r.lookups.Done()
+			r.refreshPackagedIDs()
+		}()
 	}
 	if c.val == nil {
 		return []string{}

@@ -88,7 +88,7 @@ func newSessionsServer(t *testing.T) *sessionsServer {
 			writeFile(t, filepath.Join(*dir, "hls", r, "init.mp4"), "the init of "+r)
 		}
 	}
-	h := &HLSHandler{Packages: usePackages(t, root), CacheDir: t.TempDir()}
+	h := ownHLS(t, &HLSHandler{Packages: usePackages(t, root)})
 	verifier, err := auth.New(context.Background(), testIssuer(t), "chino-web", true)
 	if err != nil {
 		t.Fatal(err)
@@ -989,7 +989,7 @@ func TestAnExtrasMasterIsKeptByItsRecord(t *testing.T) {
 		t.Run(c, func(t *testing.T) {
 			root := t.TempDir()
 			copyTree(t, filepath.Join("testdata", "packages"), root)
-			h := &HLSHandler{Packages: usePackages(t, root), CacheDir: t.TempDir(), FFmpegBin: fakeBin(t, "ffmpeg", "exit 1")}
+			h := ownHLS(t, &HLSHandler{Packages: usePackages(t, root), FFmpegBin: fakeBin(t, "ffmpeg", "exit 1")})
 			captureLog(t)
 			rec := filepath.Join(root, "extras", extraTrailer[:2], extraTrailer, "manifest.json")
 			good := string(mustRead(t, rec))

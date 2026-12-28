@@ -194,7 +194,7 @@ func TestASubtitleCutByTheStorageIsNotKept(t *testing.T) {
 	ffmpeg := sayingFFmpeg(t, state, `
 printf 'WEBVTT\n\n00:01.000 --> 00:02.000\none\n\n'
 [ -n "$failing" ] || printf '00:03.000 --> 00:04.000\ntwo\n\n'`)
-	h := &Handler{FFmpegBin: ffmpeg, CacheDir: t.TempDir()}
+	h := ownPlay(t, &Handler{FFmpegBin: ffmpeg})
 	ask := func() *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.serveSubtitleExtract(w, httptest.NewRequest(http.MethodGet, "/sub", nil), "/film.mkv", 0, "i1", "i1#sub:0")
@@ -373,7 +373,7 @@ func windowSetup(t *testing.T, script string) (h *HLSHandler, src *source, state
 	h = &HLSHandler{Catalog: fakeKatalog(t, file), MediaRoot: root, FFmpegBin: sayingFFmpeg(t, state, `
 cp "$state/init" "$out/init.mp4"
 `+script), CacheDir: t.TempDir()}
-	t.Cleanup(func() { waitProductions(t, h) })
+	ownHLS(t, h)
 	return h, &source{key: "i1", file: file, probe: &Probe{VideoCodec: "hevc", Width: 1920, Height: 1080, DurationMs: 60_000}}, state
 }
 
@@ -606,8 +606,8 @@ func TestASourceTheStorageFailsIsAnswered502(t *testing.T) {
 	ffprobe := fakeBin(t, "ffprobe", `
 [ ! -e '`+state+`/failing' ] || { echo '`+src+`: Input/output error' >&2; exit 1; }
 echo '`+probeJSON("matroska,webm", "mpeg2video", 320, 180, "aac", 2, 800_000)+`'`)
-	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, CacheDir: t.TempDir(), FFprobeBin: ffprobe}
-	ph := &Handler{Catalog: h.Catalog, MediaRoot: root, CacheDir: h.CacheDir, FFprobeBin: ffprobe}
+	h := ownHLS(t, &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFprobeBin: ffprobe})
+	ph := ownPlay(t, &Handler{Catalog: h.Catalog, MediaRoot: root, CacheDir: h.CacheDir, FFprobeBin: ffprobe})
 	for route, w := range map[string]*httptest.ResponseRecorder{
 		"master.m3u8":     get(h, "/api/play/i1/master.m3u8"),
 		"copy/index.m3u8": get(h, "/api/play/i1/copy/index.m3u8"),
@@ -990,12 +990,12 @@ func TestAnOriginalTheStorageCannotStatIsAnswered502(t *testing.T) {
 	root, src := mediaFile(t, "film.mkv")
 	for _, file := range []string{src, "/elsewhere/film.mkv"} {
 		failStat(t, file)
-		h := &HLSHandler{Catalog: fakeKatalog(t, file), MediaRoot: root, CacheDir: t.TempDir()}
+		h := ownHLS(t, &HLSHandler{Catalog: fakeKatalog(t, file), MediaRoot: root})
 		if w := get(h, "/api/play/i1/master.m3u8"); w.Code != http.StatusBadGateway || w.Body.String() != "source read failed\n" {
 			t.Errorf("%s: master: %d %q", file, w.Code, w.Body)
 		}
 	}
-	ph := &Handler{Catalog: fakeKatalog(t, src), MediaRoot: root, CacheDir: t.TempDir()}
+	ph := ownPlay(t, &Handler{Catalog: fakeKatalog(t, src), MediaRoot: root})
 	for _, route := range []string{"info", "subtitles/0.vtt"} {
 		if w := getPlay(ph, "/api/play/i1/"+route); w.Code != http.StatusBadGateway || w.Body.String() != "source read failed\n" {
 			t.Errorf("%s: %d %q", route, w.Code, w.Body)
@@ -1005,7 +1005,7 @@ func TestAnOriginalTheStorageCannotStatIsAnswered502(t *testing.T) {
 	// With a package that can be read the title plays from it, as with no
 	// original; with one that cannot, 502 still.
 	l := stageLibrary(t)
-	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, Packages: l.packages, CacheDir: t.TempDir()}
+	h := ownHLS(t, &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, Packages: l.packages})
 	ph.Packages, ph.HLS = l.packages, h
 	if w := get(h, "/api/play/"+libItem+"/master.m3u8?caps=avc,aac"); w.Code != 200 {
 		t.Errorf("master from the package: %d %q", w.Code, w.Body)
@@ -1043,6 +1043,7 @@ func TestAProbeWithAnUnreadableEndIsNotKept(t *testing.T) {
 		FFprobeBin: fakeBin(t, "ffprobe", "echo run >> '"+runs+"'\necho '"+
 			probeJSON("mpegts", "mpeg2video", 320, 180, "aac", 2, 800_000)+"'")}
 	heal := failStorage(t, src, 0.9)
+	ownHLS(t, h)
 	ask := func(want int) {
 		t.Helper()
 		if w := get(h, "/api/play/i1/master.m3u8"); w.Code != 200 {
@@ -1081,11 +1082,11 @@ func TestNoAnswerNamesAFile(t *testing.T) {
 
 	root, src := mediaFile(t, "film.mkv")
 	bad := fakeBin(t, "ffprobe", "echo '"+src+": Invalid data found when processing input' >&2\nexit 1")
-	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, CacheDir: t.TempDir(), FFprobeBin: bad}
+	h := ownHLS(t, &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFprobeBin: bad})
 	if w := get(h, "/api/play/i1/master.m3u8"); w.Code != http.StatusNotFound || w.Body.String() != "source unavailable\n" {
 		t.Errorf("master of a damaged file: %d %q", w.Code, w.Body)
 	}
-	ph := &Handler{Catalog: h.Catalog, MediaRoot: root, CacheDir: h.CacheDir, FFprobeBin: bad}
+	ph := ownPlay(t, &Handler{Catalog: h.Catalog, MediaRoot: root, CacheDir: h.CacheDir, FFprobeBin: bad})
 	if w := getPlay(ph, "/api/play/i1/info"); w.Code != http.StatusBadGateway || w.Body.String() != "probe failed\n" {
 		t.Errorf("info of a damaged file: %d %q", w.Code, w.Body)
 	}

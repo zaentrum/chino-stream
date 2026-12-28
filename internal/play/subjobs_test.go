@@ -66,8 +66,7 @@ func subtitled(t *testing.T, kat *catalog.Client, root string, live *LiveWorker)
 	t.Helper()
 	jobs := NewSubtitleJobs()
 	jobs.wait = 10 * time.Second
-	t.Cleanup(jobs.Close)
-	return &Handler{Catalog: kat, MediaRoot: root, CacheDir: t.TempDir(), Live: live, Subtitles: jobs}
+	return ownPlay(t, &Handler{Catalog: kat, MediaRoot: root, Live: live, Subtitles: jobs})
 }
 
 // askSubtitle asks h for path until ctx ends.

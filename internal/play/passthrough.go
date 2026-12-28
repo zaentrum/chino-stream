@@ -79,7 +79,12 @@ func copyNamespace(file string) (ns, stamp string, err error) {
 // miss. The plan is small (~few KB per movie) so we just JSON-encode it next
 // to the segment cache.
 func (h *HLSHandler) loadOrBuildPlan(ctx context.Context, src *source) (*passPlan, error) {
-	return storage.Once(ctx, src.file, "", func(ctx context.Context) (*passPlan, error) { return h.loadOrBuildPlanAt(ctx, src, 0) })
+	// Counted here, before the work may be left: with no key it runs once.
+	h.lateWork.Add(1)
+	return storage.Once(ctx, src.file, "", func(ctx context.Context) (*passPlan, error) {
+		defer h.lateWork.Done()
+		return h.loadOrBuildPlanAt(ctx, src, 0)
+	})
 }
 
 // loadOrBuildPlanAt is loadOrBuildPlan reading an original without sample
@@ -619,7 +624,9 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	// Refused, the request leaves it to be made for the next one.
+	h.lateWork.Add(1)
 	short, err := storage.Once(r.Context(), src.file, "", func(ctx context.Context) (string, error) {
+		defer h.lateWork.Done()
 		return h.ensurePassthroughSegment(ctx, itemID, plan, seg, cachePath, func(ctx context.Context, out io.Writer) (madeCopy, error) {
 			if ix != nil {
 				made, err := ix.made(seg, out)

@@ -589,6 +589,7 @@ func TestPackagedMasterNamesEveryVariant(t *testing.T) {
 func TestExtraMasterNamesItsVariants(t *testing.T) {
 	h := &HLSHandler{Packages: usePackages(t, filepath.Join("testdata", "packages")),
 		CacheDir: t.TempDir(), FFmpegBin: fakeBin(t, "ffmpeg", "exit 1")}
+	ownHLS(t, h)
 	captureLog(t)
 	w := get(h, extraURL(pkgStereoLadder, extraTrailer, "master.m3u8?caps=avc,aac"))
 	if w.Code != 200 {
@@ -606,14 +607,9 @@ func TestExtraMasterNamesItsVariants(t *testing.T) {
 func onTheFlyHandlers(t *testing.T, file, probe string) (*HLSHandler, *Handler) {
 	t.Helper()
 	root, src := mediaFile(t, file)
-	cache, err := os.MkdirTemp("", "chino-stream-names-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(cache) })
-	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFmpegBin: fakeBin(t, "ffmpeg", "exit 1"),
-		FFprobeBin: probeFFprobe(t, probe), CacheDir: cache}
-	return h, &Handler{Catalog: h.Catalog, MediaRoot: root, FFprobeBin: h.FFprobeBin, CacheDir: cache, HLS: h}
+	h := ownHLS(t, &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFmpegBin: fakeBin(t, "ffmpeg", "exit 1"),
+		FFprobeBin: probeFFprobe(t, probe)})
+	return h, ownPlay(t, &Handler{Catalog: h.Catalog, MediaRoot: root, FFprobeBin: h.FFprobeBin, CacheDir: h.CacheDir, HLS: h})
 }
 
 // On the fly, /play/info's qualities are the ladder's rungs by the frame
@@ -778,7 +774,7 @@ func TestLiveNamesHighOfASizeNotKnown(t *testing.T) {
 	if got, want := variantNames(t, w.Body.String()), map[string]string{"high": "High (1080p)"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("master: %v, want %v:\n%s", got, want, w.Body)
 	}
-	ph := &Handler{Catalog: on.Catalog, MediaRoot: on.MediaRoot, FFprobeBin: on.FFprobeBin, CacheDir: on.CacheDir, HLS: on}
+	ph := ownPlay(t, &Handler{Catalog: on.Catalog, MediaRoot: on.MediaRoot, FFprobeBin: on.FFprobeBin, CacheDir: on.CacheDir, HLS: on})
 	i := getPlay(ph, "/api/play/i1/info?caps=avc,aac")
 	var info struct {
 		Qualities []map[string]string `json:"qualities"`

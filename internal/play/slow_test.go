@@ -197,7 +197,7 @@ func TestAPackagedTitlePlaysOnAStorageSlowerThanTheLimit(t *testing.T) {
 	roots := l.root + ":" + other
 	slowRoots(t, roots, limit, func(string, int) time.Duration { return limit * 12 / 10 })
 	h := &HLSHandler{Catalog: catalog.New(l.katalog.srv.URL), Packages: l.packages, MediaRoot: roots}
-	p := &Handler{Catalog: h.Catalog, Packages: l.packages, MediaRoot: roots, CacheDir: t.TempDir()}
+	p := ownPlay(t, &Handler{Catalog: h.Catalog, Packages: l.packages, MediaRoot: roots})
 	for i, route := range []string{"info" + awayCaps, "master.m3u8" + awayCaps, "v0/playlist.m3u8", "v0/init.mp4", "v0/seg-00001.m4s",
 		"v0/seg-00002.m4s", "a1/playlist.m3u8", "a1/seg-00001.m4s", "s2/playlist.m3u8", "s2/seg-00001.vtt", "v0/seg-00001.m4s", "v0/seg-00003.m4s"} {
 		n := tries(t, route, limit, func() *httptest.ResponseRecorder {
@@ -311,7 +311,8 @@ func TestALateRecordIsNoOtherWayToPlay(t *testing.T) {
 			packages := l.katalog.resolver()
 			h = &HLSHandler{Catalog: asset, Packages: packages, MediaRoot: roots, FFmpegBin: ffmpeg, FFprobeBin: ffprobe, CacheDir: cache,
 				TranscodePreset: "veryfast"}
-			p = &Handler{Catalog: asset, Packages: packages, MediaRoot: roots, FFmpegBin: ffmpeg, FFprobeBin: ffprobe, CacheDir: cache}
+			ownHLS(t, h)
+			p = ownPlay(t, &Handler{Catalog: asset, Packages: packages, MediaRoot: roots, FFmpegBin: ffmpeg, FFprobeBin: ffprobe, CacheDir: cache})
 		}
 		eachCallLate(t, s, tc.url, "", limit*3/2, fresh, func() *httptest.ResponseRecorder {
 			if strings.HasPrefix(tc.url, item+"info") {
@@ -346,7 +347,7 @@ func TestALateMasterIsNoOtherWayToPlay(t *testing.T) {
 		roots := filepath.Dir(p.dir) + ":" + other
 		s := slowRoots(t, roots, limit, nil)
 		h.MediaRoot = roots
-		info := &Handler{Catalog: h.Catalog, Packages: h.Packages, MediaRoot: roots, CacheDir: h.CacheDir, HLS: h}
+		info := ownPlay(t, &Handler{Catalog: h.Catalog, Packages: h.Packages, MediaRoot: roots, CacheDir: h.CacheDir, HLS: h})
 		eachCallLate(t, s, tc.route, "", limit*3/2, func() {
 			waitProductions(t, h)
 			storage.SetRoots(nil)
@@ -526,7 +527,8 @@ func TestAnIndexReadThatIsGivenUpIsNoEncode(t *testing.T) {
 			}
 			h = &HLSHandler{Catalog: fakeKatalog(t, tc.film), MediaRoot: roots, FFmpegBin: windows, FFprobeBin: probe, CacheDir: cache,
 				TranscodePreset: "ultrafast"}
-			p = &Handler{Catalog: h.Catalog, MediaRoot: roots, FFprobeBin: probe, CacheDir: cache, HLS: h}
+			ownHLS(t, h)
+			p = ownPlay(t, &Handler{Catalog: h.Catalog, MediaRoot: roots, FFprobeBin: probe, CacheDir: cache, HLS: h})
 		}
 		eachCallLate(t, s, filepath.Base(tc.film)+" "+tc.route, "", tc.late, fresh, func() *httptest.ResponseRecorder {
 			if lower, ok := strings.CutPrefix(tc.route, "info"); ok {
@@ -591,7 +593,7 @@ func TestAScanReadShortIsNotKept(t *testing.T) {
 		})
 		h.streamIndexes.jobs.Wait()
 	}
-	h := &HLSHandler{CacheDir: t.TempDir()}
+	h := ownHLS(t, &HLSHandler{})
 	session(h)
 	scan := s.calls("film.mkv")
 	whole, state, why := h.streamIndex(context.Background(), src)
@@ -599,7 +601,7 @@ func TestAScanReadShortIsNotKept(t *testing.T) {
 		t.Fatalf("not indexed in %d calls: %d %s", scan, state, why)
 	}
 	for n := 1; n <= scan; n++ {
-		h := &HLSHandler{CacheDir: t.TempDir()}
+		h := ownHLS(t, &HLSHandler{})
 		delay = nth("film.mkv", n, 5*limit)
 		session(h)
 		delay = nil
@@ -696,7 +698,7 @@ func TestALateCallEndsNoRunningEncode(t *testing.T) {
 	h := &HLSHandler{Catalog: fakeKatalog(t, film), MediaRoot: first + ":" + other, FFprobeBin: probeFFprobe(t, hevcFilm), CacheDir: t.TempDir(),
 		FFmpegBin:       fakeBin(t, "ffmpeg", "touch '"+started+"'\nsleep 1\nexec '"+inner+"' \"$@\""),
 		TranscodePreset: "veryfast"}
-	quiesce(t, h)
+	ownHLS(t, h)
 	s := slowRoots(t, h.MediaRoot, limit, nil)
 	answered := make(chan *httptest.ResponseRecorder, 1)
 	go func() { answered <- get(h, "/api/play/i1/high/0.m4s") }()

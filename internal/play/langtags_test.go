@@ -1,7 +1,6 @@
 package play
 
 import (
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -254,15 +253,8 @@ func TestPlayInfoKeepsATitlesRegionOrScript(t *testing.T) {
 	}
 
 	captureLog(t)
-	// The master starts a warm in the background; its ffmpeg fails at once,
-	// and its cache lives outside the test's temp dirs so the warm cannot
-	// race their cleanup.
-	cache, err := os.MkdirTemp("", "chino-stream-master-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(cache) })
-	hls := &HLSHandler{Catalog: h.Catalog, MediaRoot: root, FFmpegBin: fakeBin(t, "ffmpeg", "exit 1"), FFprobeBin: h.FFprobeBin, CacheDir: cache}
+	// The master starts a warm in the background; its ffmpeg fails at once.
+	hls := ownHLS(t, &HLSHandler{Catalog: h.Catalog, MediaRoot: root, FFmpegBin: fakeBin(t, "ffmpeg", "exit 1"), FFprobeBin: h.FFprobeBin})
 	w := get(hls, "/api/play/i1/master.m3u8?caps=avc,aac")
 	for _, s := range []string{
 		`NAME="Portuguese (Brazil)",LANGUAGE="por",DEFAULT=YES`,

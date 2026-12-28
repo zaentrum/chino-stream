@@ -313,8 +313,8 @@ func unionPackage(t *testing.T, record bool, stereo, surround []unionTrack) (*HL
 	res := f.resolver()
 	state := t.TempDir()
 	ffmpeg := windowFFmpeg(t, state, 0, 4, "")
-	h := &HLSHandler{Catalog: noAsset(t), Packages: res, FFmpegBin: ffmpeg, CacheDir: t.TempDir(), TranscodePreset: "veryfast"}
-	return h, &Handler{Catalog: h.Catalog, Packages: res, FFmpegBin: ffmpeg, CacheDir: h.CacheDir}, dir
+	h := ownHLS(t, &HLSHandler{Catalog: noAsset(t), Packages: res, FFmpegBin: ffmpeg, TranscodePreset: "veryfast"})
+	return h, ownPlay(t, &Handler{Catalog: h.Catalog, Packages: res, FFmpegBin: ffmpeg, CacheDir: h.CacheDir}), dir
 }
 
 // infoAudio is GET /play/info's audio_tracks and audio_codec for caps.
@@ -505,6 +505,7 @@ func TestAnExtraServesItsCompanions(t *testing.T) {
 	f.setExtra(catalog.ExtraPlayback{ExtraID: extra, ItemID: unionItem, Dir: dir, Record: "package.json"})
 	h := &HLSHandler{Catalog: noAsset(t), Packages: f.resolver(), FFmpegBin: windowFFmpeg(t, t.TempDir(), 0, 4, ""),
 		CacheDir: t.TempDir(), TranscodePreset: "veryfast"}
+	ownHLS(t, h)
 
 	for _, tc := range []struct {
 		caps     string

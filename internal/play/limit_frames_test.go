@@ -65,7 +65,7 @@ func framesPackage(t *testing.T, record, master []string) (h *HLSHandler, state 
 	state = t.TempDir()
 	h = &HLSHandler{Catalog: noAsset(t), Packages: f.resolver(), CacheDir: t.TempDir(),
 		FFmpegBin: windowFFmpeg(t, state, 0, 10, ""), TranscodePreset: "veryfast"}
-	quiesce(t, h)
+	ownHLS(t, h)
 	return h, state
 }
 

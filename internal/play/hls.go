@@ -112,6 +112,21 @@ type HLSHandler struct {
 	copyTries     copyTries
 	copyWork      sync.WaitGroup
 	passPlanFails sync.Map // path → time.Time
+
+	// warms are the cache warms under way (warm), and lateWork the plans and
+	// segments of the muxed stream copy being made, which go on when who asked
+	// for one is refused (storage.Once). Tests wait for them.
+	warms    sync.WaitGroup
+	lateWork sync.WaitGroup
+}
+
+// warm is goWarm of f, counted: a warm goes on after the request's answer.
+func (h *HLSHandler) warm(f func()) {
+	h.warms.Add(1)
+	goWarm(func() {
+		defer h.warms.Done()
+		f()
+	})
 }
 
 // segmentSec is the target HLS segment length. 6s is the canonical HLS
@@ -411,14 +426,14 @@ func (h *HLSHandler) warmOnTheFly(src *source, ql Quality, caps Caps, live bool,
 	if live {
 		h.warmLive(src, ql, caps.MaxVideoHeight(), start, tSec)
 	} else {
-		goWarm(func() { h.warmTranscode(src, ql, caps.MaxVideoHeight(), start) })
+		h.warm(func() { h.warmTranscode(src, ql, caps.MaxVideoHeight(), start) })
 	}
 	if mirror != nil {
-		goWarm(func() { warmMirrorStart(src, mirror) })
+		h.warm(func() { warmMirrorStart(src, mirror) })
 	}
 	if listed := onTheFlyListed(src, union, mirror); listed != nil {
 		started := onTheFlyStarted(src, start, mirror)
-		goWarm(func() { warmListedCompanions(src, listed, started) })
+		h.warm(func() { warmListedCompanions(src, listed, started) })
 	}
 }
 
@@ -819,7 +834,7 @@ func (h *HLSHandler) serveOnTheFlyMaster(w http.ResponseWriter, r *http.Request,
 	// follow this master.m3u8 race the work that's already in flight. Cuts
 	// ~400 ms off cold start on a libx264 transcode path.
 	if useCopy {
-		goWarm(func() { h.warmCopy(src, live) })
+		h.warm(func() { h.warmCopy(src, live) })
 	} else {
 		h.warmOnTheFly(src, ql, caps, live, tParam(r))
 	}
@@ -908,7 +923,7 @@ func (h *HLSHandler) Prewarm(w http.ResponseWriter, r *http.Request) {
 		// body so client telemetry can distinguish "packaged-warming"
 		// from "warming" (transcode) and the old "packaged" no-op.
 		q := r.URL.Query().Get("q")
-		goWarm(func() { h.warmPackaged(p, mf, caps, q, tSec) })
+		h.warm(func() { h.warmPackaged(p, mf, caps, q, tSec) })
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte("packaged-warming"))
 		return
@@ -942,7 +957,7 @@ func (h *HLSHandler) Prewarm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if useCopy {
-		goWarm(func() { h.warmCopy(src, live) })
+		h.warm(func() { h.warmCopy(src, live) })
 	} else {
 		h.warmOnTheFly(src, ql, caps, live, tSec)
 	}

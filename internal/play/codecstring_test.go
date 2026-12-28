@@ -2,7 +2,6 @@ package play
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -51,18 +50,13 @@ func TestCopyVariantDeclaresTheRealAudioCodec(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root, src := mediaFile(t, "film.mp4")
-			cache, err := os.MkdirTemp("", "chino-stream-master-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(cache) })
 			h := &HLSHandler{
 				Catalog:    fakeKatalog(t, src),
 				MediaRoot:  root,
 				FFmpegBin:  fakeBin(t, "ffmpeg", "exit 1"),
 				FFprobeBin: probeFFprobe(t, tc.probe),
-				CacheDir:   cache,
 			}
+			ownHLS(t, h)
 			plannedCopy(t, h, src)
 			body := get(h, "/api/play/i1/master.m3u8"+tc.query).Body.String()
 			if !strings.Contains(body, "\ncopy/index.m3u8") || !strings.Contains(body, tc.codecs+",") {

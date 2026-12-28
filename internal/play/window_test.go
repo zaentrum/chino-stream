@@ -94,6 +94,7 @@ func TestAWindowsSegmentsAreServedAsTheyAreFinished(t *testing.T) {
 	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFmpegBin: gatedFFmpeg(t, state, 10),
 		FFprobeBin: probeFFprobe(t, probeJSON("matroska,webm", "hevc", 1920, 1080, "aac", 2, 8_000_000)),
 		CacheDir:   t.TempDir(), TranscodePreset: "veryfast"}
+	ownHLS(t, h)
 	ctx := context.Background()
 	source := &source{key: "i1", file: src, probe: &Probe{VideoCodec: "hevc", Width: 1920, Height: 1080, DurationMs: 600_000}}
 
@@ -149,7 +150,7 @@ func TestAWindowNobodyAsksForAnyMoreIsGivenUp(t *testing.T) {
 	captureLog(t)
 	state := t.TempDir()
 	root, src := mediaFile(t, "film.mkv")
-	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFmpegBin: gatedFFmpeg(t, state, 10), CacheDir: t.TempDir()}
+	h := ownHLS(t, &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFmpegBin: gatedFFmpeg(t, state, 10)})
 	h.windows.idle = 300 * time.Millisecond
 	idle := h.windows.idle
 	source := &source{key: "i1", file: src, probe: &Probe{VideoCodec: "hevc", Width: 1920, Height: 1080, DurationMs: 600_000}}
@@ -187,7 +188,7 @@ func TestAWarmProductionRunsToItsEnd(t *testing.T) {
 	captureLog(t)
 	state := t.TempDir()
 	root, src := mediaFile(t, "film.mkv")
-	h := &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFmpegBin: gatedFFmpeg(t, state, 10), CacheDir: t.TempDir()}
+	h := ownHLS(t, &HLSHandler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFmpegBin: gatedFFmpeg(t, state, 10)})
 	h.windows.idle = 50 * time.Millisecond
 	source := &source{key: "i1", file: src, probe: &Probe{VideoCodec: "hevc", Width: 1920, Height: 1080, DurationMs: 600_000}}
 	ctx, cancel := context.WithCancel(withWarmContext(context.Background()))

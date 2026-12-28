@@ -606,10 +606,10 @@ func (h *HLSHandler) warmLive(src *source, ql Quality, maxHeight int, start *aud
 	probe := src.probe
 	switch {
 	case start != nil && start.companion() && src.fromPackage():
-		goWarm(func() { warmRendition(src.pkg, start.rendition, 0, true) })
+		h.warm(func() { warmRendition(src.pkg, start.rendition, 0, true) })
 	case probe != nil && len(probe.AudioTracks) > 0 && src.fromPackage():
 		idx := defaultAudioIndex(probe.AudioTracks)
-		goWarm(func() {
+		h.warm(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			for _, k := range append([]int{-1}, liveRange(probe.DurationMs, k0, liveWarmSegments)...) {

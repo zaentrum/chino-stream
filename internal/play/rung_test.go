@@ -267,20 +267,14 @@ func TestMasterAdvertisesWhatTheVariantIs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root, src := mediaFile(t, "film.mp4")
 			// Master starts a warm in the background; its ffmpeg fails at
-			// once, and its cache lives outside the test's temp dirs so the
-			// warm cannot race their cleanup.
-			cache, err := os.MkdirTemp("", "chino-stream-master-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(cache) })
+			// once.
 			h := &HLSHandler{
 				Catalog:    fakeKatalog(t, src),
 				MediaRoot:  root,
 				FFmpegBin:  fakeBin(t, "ffmpeg", "exit 1"),
 				FFprobeBin: probeFFprobe(t, tc.probe),
-				CacheDir:   cache,
 			}
+			ownHLS(t, h)
 			plannedCopy(t, h, src)
 			w := get(h, "/api/play/i1/master.m3u8"+tc.query)
 			if w.Code != 200 {
@@ -334,7 +328,7 @@ func TestAdvertisedResolutionIsWhatFFmpegEncodes(t *testing.T) {
 	for _, tc := range cases {
 		size := sources[tc.src]
 		src := filepath.Join(root, tc.src)
-		h := &HLSHandler{FFmpegBin: ffmpeg, FFprobeBin: ffprobe, CacheDir: t.TempDir(), TranscodePreset: "ultrafast"}
+		h := ownHLS(t, &HLSHandler{FFmpegBin: ffmpeg, FFprobeBin: ffprobe, TranscodePreset: "ultrafast"})
 		ql := QualityLadder[tc.rung]
 		probe := &Probe{Width: size[0], Height: size[1], DurationMs: 2000}
 		s := &source{key: "i1", file: src, probe: probe}

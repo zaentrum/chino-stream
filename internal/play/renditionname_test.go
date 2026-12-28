@@ -1,7 +1,6 @@
 package play
 
 import (
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -129,18 +128,13 @@ func TestMasterNamesTheAudioRenditions(t *testing.T) {
 		`{"codec_type":"audio","codec_name":"ac3","channels":2}` +
 		`],"format":{"format_name":"matroska,webm","duration":"600.0","bit_rate":"4000000"}}`
 	root, src := mediaFile(t, "film.mkv")
-	cache, err := os.MkdirTemp("", "chino-stream-master-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(cache) })
 	h := &HLSHandler{
 		Catalog:    fakeKatalog(t, src),
 		MediaRoot:  root,
 		FFmpegBin:  fakeBin(t, "ffmpeg", "exit 1"),
 		FFprobeBin: probeFFprobe(t, probe),
-		CacheDir:   cache,
 	}
+	ownHLS(t, h)
 	w := get(h, "/api/play/i1/master.m3u8")
 	if w.Code != 200 {
 		t.Fatalf("master: %d %q", w.Code, w.Body)

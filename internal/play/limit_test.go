@@ -51,7 +51,7 @@ func TestALimitComparesTheNamedHeight(t *testing.T) {
 // playlist with it, and a q that names one plays the ladder. (highest
 // quality)
 func TestALimitedMasterHasNoTallerRung(t *testing.T) {
-	h := &HLSHandler{Packages: usePackages(t, filepath.Join("testdata", "packages")), CacheDir: t.TempDir()}
+	h := ownHLS(t, &HLSHandler{Packages: usePackages(t, filepath.Join("testdata", "packages"))})
 	cases := []struct {
 		name, query string
 		rungs       []string
@@ -93,7 +93,7 @@ func TestALimitedMasterHasNoTallerRung(t *testing.T) {
 // header: one address, two people, two lists. The 304 that renews it says so
 // too. (highest quality)
 func TestAKeptPlaylistVariesByCredential(t *testing.T) {
-	h := &HLSHandler{Packages: usePackages(t, filepath.Join("testdata", "packages")), CacheDir: t.TempDir()}
+	h := ownHLS(t, &HLSHandler{Packages: usePackages(t, filepath.Join("testdata", "packages"))})
 	router := chi.NewRouter()
 	router.Route("/api/play/{itemId}", h.Routes)
 	for _, route := range []string{"master.m3u8?caps=avc", "v1/playlist.m3u8"} {
@@ -164,7 +164,7 @@ func TestALimitedInfoHasNoTallerRung(t *testing.T) {
 // answer 403 by their own addresses; a rung within the limit and the audio
 // do not. (highest quality)
 func TestATallerRenditionAnswers403ByItsOwnAddress(t *testing.T) {
-	h := &HLSHandler{Packages: usePackages(t, filepath.Join("testdata", "packages")), CacheDir: t.TempDir()}
+	h := ownHLS(t, &HLSHandler{Packages: usePackages(t, filepath.Join("testdata", "packages"))})
 	base := "/api/play/" + pkgUHD + "/"
 	for _, file := range []string{"playlist.m3u8", "iframes.m3u8", "init.mp4", "seg-00001.m4s"} {
 		// cached first without a limit
@@ -189,6 +189,7 @@ func TestATallerRenditionAnswers403ByItsOwnAddress(t *testing.T) {
 func TestAnExtraIsHeldToTheLimit(t *testing.T) {
 	h := &HLSHandler{Packages: usePackages(t, filepath.Join("testdata", "packages")),
 		CacheDir: t.TempDir(), FFmpegBin: fakeBin(t, "ffmpeg", "exit 1")}
+	ownHLS(t, h)
 	captureLog(t)
 	url := func(route, query string) string { return extraURL(pkgStereoLadder, extraTrailer, route) + query }
 	w := get(h, url("master.m3u8", "?caps=avc,aac&max_height=480"))
@@ -218,7 +219,7 @@ func TestAPackageWithNothingWithinTheLimitPlaysOnTheFly(t *testing.T) {
 	h, ph, _ := unionPackage(t, false, commentaryFirst.stereo, commentaryFirst.surround)
 	state := t.TempDir()
 	h.FFmpegBin = windowFFmpeg(t, state, 0, 10, "")
-	quiesce(t, h)
+	ownHLS(t, h)
 	base := "/api/play/" + unionItem + "/"
 	w := get(h, base+"master.m3u8?caps=avc,hvc,aac&max_height=720")
 	_, variants := copyMaster(w.Body.String())
@@ -253,7 +254,7 @@ func TestAnOriginalOverTheLimitIsNeverCopied(t *testing.T) {
 	captureLog(t)
 	probe := liveProbe("mov,mp4,m4a,3gp,3g2,mj2", "h264", 3840, 2160, "aac", "20.021")
 	h, _, file := liveOriginal(t, probe, nil, LiveWorkerOff)
-	ph := &Handler{Catalog: h.Catalog, MediaRoot: h.MediaRoot, FFprobeBin: h.FFprobeBin, CacheDir: h.CacheDir, HLS: h}
+	ph := ownPlay(t, &Handler{Catalog: h.Catalog, MediaRoot: h.MediaRoot, FFprobeBin: h.FFprobeBin, CacheDir: h.CacheDir, HLS: h})
 	plannedCopy(t, h, file)
 	const caps = "?caps=avc,aac"
 	if body := get(h, "/api/play/i1/master.m3u8"+caps).Body.String(); !strings.Contains(body, "copy/index.m3u8") {
@@ -361,7 +362,7 @@ func TestAFileFoundAnewIsHeldToo(t *testing.T) {
 	packages := f.resolver()
 	now := time.Now()
 	packages.now = func() time.Time { return now }
-	h := &HLSHandler{Catalog: noAsset(t), Packages: packages, CacheDir: t.TempDir()}
+	h := ownHLS(t, &HLSHandler{Catalog: noAsset(t), Packages: packages})
 	url := "/api/play/" + item + "/v0/playlist.m3u8?max_height=720"
 	if code := get(h, url).Code; code != http.StatusOK {
 		t.Fatalf("the 720p rung held to 720: %d", code)

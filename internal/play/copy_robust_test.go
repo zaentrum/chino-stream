@@ -494,7 +494,7 @@ func TestAPersistedIndexOfOtherTracksIsMadeAgain(t *testing.T) {
 	}
 	made := testutil.ToFloat64(metrics.CopyIndexes.WithLabelValues("cues"))
 	again := &HLSHandler{Catalog: h.Catalog, MediaRoot: root, FFmpegBin: h.FFmpegBin, FFprobeBin: ffprobe, CacheDir: h.CacheDir}
-	quiesce(t, again)
+	ownHLS(t, again)
 	w := get(again, "/api/play/i1/master.m3u8"+caps)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "video/index.m3u8") {
 		t.Fatalf("the master: %d\n%s", w.Code, w.Body)
@@ -551,7 +551,7 @@ func TestABackgroundBuildThatPanicsFailsItsFile(t *testing.T) {
 	if got := testutil.ToFloat64(metrics.CopyFallbacks.WithLabelValues("panic")); got != panics+1 {
 		t.Errorf("panics counted: %v more, want 1", got-panics)
 	}
-	ph := &Handler{Catalog: h.Catalog, MediaRoot: root, FFprobeBin: ffprobe, HLS: h}
+	ph := ownPlay(t, &Handler{Catalog: h.Catalog, MediaRoot: root, FFprobeBin: ffprobe, HLS: h})
 	var info map[string]any
 	_ = json.Unmarshal(getPlay(ph, "/api/play/i1/info"+caps).Body.Bytes(), &info)
 	if info["mode"] != "transcode" || !strings.Contains(info["reason"].(string), "could not be played as it is") {

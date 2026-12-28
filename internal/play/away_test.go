@@ -138,7 +138,7 @@ func TestWithOneRootTheStorageIsCalledDirectly(t *testing.T) {
 	}, map[string]string{libItem: pkg})
 	c := catalog.New(k.URL)
 	subs := styledRouter(&Handler{Catalog: c, Packages: NewResolver(c), MediaRoot: l.root})
-	p := &Handler{Catalog: h.Catalog, Packages: l.packages, MediaRoot: l.root, CacheDir: t.TempDir()}
+	p := ownPlay(t, &Handler{Catalog: h.Catalog, Packages: l.packages, MediaRoot: l.root})
 	for _, tc := range []struct {
 		path         string
 		first, again int32
@@ -262,6 +262,7 @@ func TestViewersOfAnotherRootNoticeNothing(t *testing.T) {
 	packaged := &HLSHandler{Packages: l.packages, MediaRoot: roots}
 	m.hang(other)
 	original := &HLSHandler{Catalog: fakeKatalog(t, film), MediaRoot: roots, FFprobeBin: probeFFprobe(t, hevcFilm), CacheDir: t.TempDir()}
+	ownHLS(t, original)
 	var waiting sync.WaitGroup
 	for range 3 * storage.MostHeld {
 		waiting.Add(1)
@@ -298,8 +299,8 @@ func TestAnOriginalOnAHungRootIsRefused(t *testing.T) {
 	noPackage := newFakeLibrary(t).resolver()
 	h := &HLSHandler{Catalog: fakeKatalog(t, film), Packages: noPackage, MediaRoot: roots, FFprobeBin: probeFFprobe(t, hevcFilm),
 		CacheDir: cache}
-	quiesce(t, h)
-	p := &Handler{Catalog: h.Catalog, Packages: noPackage, MediaRoot: roots, FFprobeBin: h.FFprobeBin, CacheDir: cache}
+	ownHLS(t, h)
+	p := ownPlay(t, &Handler{Catalog: h.Catalog, Packages: noPackage, MediaRoot: roots, FFprobeBin: h.FFprobeBin, CacheDir: cache})
 	m.hang(other)
 	for _, route := range []string{"master.m3u8" + awayCaps, "video/index.m3u8", "high/0.m4s", "audio/0/0.m4s", "passthrough/0.m4s"} {
 		answers(t, route, func() {
@@ -314,6 +315,7 @@ func TestAnOriginalOnAHungRootIsRefused(t *testing.T) {
 	}
 	answers(t, "a package instead", func() {
 		withPackage := &HLSHandler{Catalog: h.Catalog, Packages: l.packages, MediaRoot: roots, FFprobeBin: h.FFprobeBin, CacheDir: cache}
+		ownHLS(t, withPackage)
 		if w := get(withPackage, "/api/play/"+libItem+"/master.m3u8"+awayCaps); w.Code != 200 {
 			t.Errorf("the package: %d %q", w.Code, w.Body)
 		}
@@ -344,7 +346,7 @@ func TestAnEncodeOfARootThatStopsAnsweringIsEnded(t *testing.T) {
 	h := &HLSHandler{Catalog: fakeKatalog(t, film), Packages: newFakeLibrary(t).resolver(), MediaRoot: other,
 		FFmpegBin: fakeBin(t, "ffmpeg", "touch '"+started+"'; exec sleep 60"), FFprobeBin: probeFFprobe(t, hevcFilm),
 		CacheDir: t.TempDir(), TranscodePreset: "veryfast"}
-	quiesce(t, h)
+	ownHLS(t, h)
 	answered := make(chan *httptest.ResponseRecorder, 1)
 	go func() { answered <- get(h, "/api/play/i1/high/0.m4s") }()
 	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
@@ -511,7 +513,7 @@ func TestTheWorkersStorageAwayIsPassedOn(t *testing.T) {
 		t.Errorf("%d calls, want one", n)
 	}
 	root, src := mediaFile(t, "film.mkv")
-	p := &Handler{Catalog: fakeKatalog(t, src), MediaRoot: root, CacheDir: t.TempDir(), Live: fw.live(LiveWorkerOn)}
+	p := ownPlay(t, &Handler{Catalog: fakeKatalog(t, src), MediaRoot: root, Live: fw.live(LiveWorkerOn)})
 	refusedAway(t, "a subtitle", getPlay(p, "/api/play/i1/subtitles/2.vtt"))
 }
 
@@ -757,6 +759,7 @@ func TestAnOriginalOfARootThatIsNotThereIsRefused(t *testing.T) {
 		nameRoots(t, roots, time.Second)
 		h := &HLSHandler{Catalog: fakeKatalog(t, filepath.Join(tc.root, "film.mkv")), Packages: newFakeLibrary(t).resolver(), MediaRoot: roots,
 			CacheDir: t.TempDir()}
+		ownHLS(t, h)
 		if w := get(h, "/api/play/i1/master.m3u8"+awayCaps); w.Code != tc.want {
 			t.Errorf("%s: %d %q, want %d", name, w.Code, w.Body, tc.want)
 		}

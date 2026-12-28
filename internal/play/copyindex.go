@@ -92,7 +92,7 @@ type streamIndexStore struct {
 	queue   chan copyScanJob
 	queued  map[string]bool
 	started bool
-	jobs    sync.WaitGroup // the background builds (tests wait for them)
+	jobs    sync.WaitGroup // the builds apart from a request (tests wait for them)
 }
 
 // indexBuild is an index being made; e is what it made, once done is closed.
@@ -181,7 +181,11 @@ func (h *HLSHandler) streamIndex(ctx context.Context, src *source) (*streamcopy.
 				return b.e.ix, b.e.state, b.e.why
 			}
 			// Refused, the request leaves it to be made for the next one.
-			go h.buildStreamIndex(src, st, b)
+			s.jobs.Add(1)
+			go func() {
+				defer s.jobs.Done()
+				h.buildStreamIndex(src, st, b)
+			}()
 		} else {
 			s.mu.Unlock()
 		}

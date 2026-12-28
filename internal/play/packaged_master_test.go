@@ -175,19 +175,14 @@ func TestPackagedLadderNoRungPlaysFallsThroughToTheTranscode(t *testing.T) {
 	packages := usePackages(t, filepath.Join("testdata", "packages"))
 	captureLog(t)
 	root, src := mediaFile(t, "film.mkv")
-	cache, err := os.MkdirTemp("", "chino-stream-master-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(cache) })
 	h := &HLSHandler{
 		Catalog:    fakeKatalog(t, src),
 		Packages:   packages,
 		MediaRoot:  root,
 		FFmpegBin:  fakeBin(t, "ffmpeg", "exit 1"),
 		FFprobeBin: probeFFprobe(t, probeJSON("matroska,webm", "hevc", 1920, 1080, "aac", 2, 8_000_000)),
-		CacheDir:   cache,
 	}
+	ownHLS(t, h)
 	// Neither HEVC nor H.264 at 2160p: the uhd package's H.264 rungs are
 	// 1080p and 720p, over a 480 cap.
 	w := get(h, "/api/play/"+pkgUHD+"/master.m3u8?caps=avc:480,aac")

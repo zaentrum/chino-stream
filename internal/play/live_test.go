@@ -46,22 +46,7 @@ func liveOriginal(t *testing.T, probe string, fw *fakeWorker, mode LiveWorkerMod
 	if fw != nil {
 		h.Live = fw.live(mode)
 	}
-	quiesce(t, h)
-	return h, state, src
-}
-
-// quiesce waits, when the test ends and before its folders go, until h
-// produces no window and runs no live job any more.
-func quiesce(t *testing.T, h *HLSHandler) {
-	t.Helper()
-	t.Cleanup(func() {
-		waitProductions(t, h)
-		if h.Live != nil {
-			settle(t, h.Live)
-		}
-		h.copyWork.Wait()
-		h.streamIndexes.jobs.Wait()
-	})
+	return ownHLS(t, h), state, src
 }
 
 // segmentCalls are the fake's segment calls, by track.
@@ -176,7 +161,7 @@ func TestLiveMasterPinsTheSessionAndWarmsItsStart(t *testing.T) {
 	l := stageLibrary(t)
 	pkg := &HLSHandler{Catalog: noAsset(t), Packages: l.packages, FFmpegBin: fakeBin(t, "ffmpeg", "exit 1"), CacheDir: t.TempDir(),
 		Live: fw.live(LiveWorkerOn)}
-	quiesce(t, pkg)
+	ownHLS(t, pkg)
 	if w := get(pkg, "/api/play/"+libItem+"/master.m3u8?caps=avc,aac"); !strings.Contains(w.Body.String(), "\nhigh/index.m3u8?caps=avc,aac&v="+libNew+"&lw=1\n") {
 		t.Errorf("package master:\n%s", w.Body)
 	}
@@ -413,9 +398,9 @@ func liveMedia(t *testing.T, fw *fakeWorker, mode LiveWorkerMode) *HLSHandler {
 	t.Helper()
 	f := newFakeLibrary(t)
 	f.setItem(catalog.Playback{ItemID: mediaItem, Package: &catalog.PackageRef{VersionID: mediaVersion, Dir: mediaDir(t), Record: "package.json"}})
-	h := &HLSHandler{Catalog: noAsset(t), Packages: f.resolver(), FFmpegBin: fakeBin(t, "ffmpeg", "exit 1"), CacheDir: t.TempDir(),
+	h := &HLSHandler{Catalog: noAsset(t), Packages: f.resolver(), FFmpegBin: fakeBin(t, "ffmpeg", "exit 1"),
 		Live: fw.live(mode)}
-	quiesce(t, h)
+	ownHLS(t, h)
 	return h
 }
 
@@ -595,6 +580,7 @@ func TestLiveSubtitles(t *testing.T) {
 	root, src := mediaFile(t, "film.mkv")
 	ph := &Handler{Catalog: fakeKatalog(t, src), MediaRoot: root, FFmpegBin: fakeBin(t, "ffmpeg", "exit 1"), CacheDir: t.TempDir(),
 		Live: fw.live(LiveWorkerOn)}
+	ownPlay(t, ph)
 	for i := 0; i < 2; i++ {
 		w := getPlay(ph, "/api/play/i1/subtitles/2.vtt?t=13")
 		if w.Code != 200 || !strings.HasPrefix(w.Body.String(), "WEBVTT") || w.Header().Get("Content-Type") != "text/vtt; charset=utf-8" {

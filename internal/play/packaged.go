@@ -371,7 +371,7 @@ func (h *HLSHandler) servePackagedMaster(w http.ResponseWriter, r *http.Request,
 			tSec, segments = n, true
 		}
 	}
-	goWarm(func() { warmStart(p, start, tSec, segments) })
+	h.warm(func() { warmStart(p, start, tSec, segments) })
 }
 
 // pinnedQuery is the query the master of version versionID writes onto its
