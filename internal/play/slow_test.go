@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -410,7 +409,7 @@ func TestALateSubtitleIsNoMissingOne(t *testing.T) {
 	p := &Handler{Catalog: c, Packages: NewResolver(c), MediaRoot: roots}
 	s := slowRoots(t, roots, limit, nil)
 	for route, want := range map[string]string{"vtt.vtt": "WEBVTT", "vtt.ass": "[Script Info]", "srt.vtt": "WEBVTT", "shifted": "WEBVTT"} {
-		eachCallLate(t, s, route, "", limit*3/2, func() {
+		eachCallLate(t, s, route, "", 5*limit, func() {
 			storage.SetRoots(nil)
 			NameRoots(roots)
 			resetPackageCaches()
@@ -563,7 +562,7 @@ func TestACopySegmentReadShortIsNotServed(t *testing.T) {
 		t.Error("the title was failed for it")
 	}
 	// The limit was waited for once: the segment is not tried again at once.
-	if retryable(fmt.Errorf("segment 1: %w", storage.ErrAway)) {
+	if retryable(&os.PathError{Op: "read", Path: film, Err: storage.ErrAway}) {
 		t.Error("a given-up read is tried again at once")
 	}
 }
