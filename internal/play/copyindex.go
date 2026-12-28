@@ -414,7 +414,7 @@ func indexOriginal(path string, st os.FileInfo, probe *Probe) (*streamcopy.Index
 	} else {
 		ix, err = streamcopy.IndexMP4(f, st.Size(), o)
 	}
-	if away := f.Err(); away != nil {
+	if away := gaveUp(f); away != nil {
 		return nil, away
 	}
 	if err != nil {
@@ -660,7 +660,7 @@ func (h *HLSHandler) scanCopyIndex(j copyScanJob) {
 	if err = safeScan(ix, f, j.path); err == nil {
 		err = ix.Check()
 	}
-	if away := f.Err(); away != nil {
+	if away := gaveUp(f); away != nil {
 		err = away
 	}
 	metrics.CopyIndexDuration.WithLabelValues("scan").Observe(time.Since(t0).Seconds())

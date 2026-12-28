@@ -277,11 +277,12 @@ func TestACallerThatGoesAwayFreesWhatItHeld(t *testing.T) {
 func TestAReadGivenUpLeavesTheBufferAlone(t *testing.T) {
 	near, _ := roots(t)
 	a := newAway(t, near)
-	f, err := Open(context.Background(), filepath.Join(near, "film.mkv"))
+	opened, err := Open(context.Background(), filepath.Join(near, "film.mkv"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer opened.Close()
+	f := opened.(*limited)
 	if f.Err() != nil {
 		t.Fatal(f.Err())
 	}

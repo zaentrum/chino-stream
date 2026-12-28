@@ -979,7 +979,7 @@ func produceCopy(path string, ix *streamcopy.Index, n int, tracks []int) (out *s
 		return nil, errOriginalChanged
 	}
 	out, err = ix.Produce(f, n, tracks)
-	if away := f.Err(); away != nil {
+	if away := gaveUp(f); away != nil {
 		return nil, away
 	}
 	return out, err

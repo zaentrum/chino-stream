@@ -19,7 +19,7 @@ import (
 // ended is judged by the open under way, which stop waits for. No path ("") is
 // not watched.
 func Watch(ctx context.Context, p *os.Process, path string) (stop func() error) {
-	if path == "" {
+	if _, several := Root(path); path == "" || !several {
 		return func() error { return nil }
 	}
 	wait := Limit()

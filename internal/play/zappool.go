@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // Zap warm pool: speculative cache of pre-warmed packaged-content
@@ -279,11 +277,6 @@ func warmOneZapItem(h *HLSHandler, itemID string) *zapPoolEntry {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
 	defer cancel()
-	// The pool is filled one item after another: one of a root that does not
-	// answer is left out, unasked.
-	if a, err := h.Packages.item(ctx, itemID, false); err == nil && a.Package != nil && storage.Stalled(a.Package.Dir) {
-		return nil
-	}
 	p, mf, answer, err := h.Packages.itemPackageManifest(ctx, itemID, "")
 	if err != nil || p == nil || mf == nil {
 		return nil

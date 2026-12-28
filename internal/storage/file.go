@@ -15,16 +15,25 @@ const chunk = 1 << 20
 
 // Stat is os.Stat with the limit.
 func Stat(ctx context.Context, path string) (os.FileInfo, error) {
+	if direct(path) {
+		return os.Stat(path)
+	}
 	return Do(ctx, path, func() (os.FileInfo, error) { return os.Stat(path) })
 }
 
 // EvalSymlinks is filepath.EvalSymlinks with the limit.
 func EvalSymlinks(ctx context.Context, path string) (string, error) {
+	if direct(path) {
+		return filepath.EvalSymlinks(path)
+	}
 	return Do(ctx, path, func() (string, error) { return filepath.EvalSymlinks(path) })
 }
 
 // ReadFile is os.ReadFile with the limit, each chunk its own call.
 func ReadFile(ctx context.Context, path string) ([]byte, error) {
+	if direct(path) {
+		return os.ReadFile(path)
+	}
 	f, err := Open(ctx, path)
 	if err != nil {
 		return nil, err
@@ -60,9 +69,19 @@ func Reach(ctx context.Context, path string) error {
 	return err
 }
 
-// File is a file read with the limit. As an os.File's, Read and Seek are for
-// one reader at a time; ReadAt may run alongside.
-type File struct {
+// File is an open file of a media root. As an os.File's, which it is with one
+// media root, Read and Seek are for one reader at a time; ReadAt may run
+// alongside.
+type File interface {
+	io.Reader
+	io.ReaderAt
+	io.Seeker
+	io.Closer
+	Stat() (os.FileInfo, error)
+}
+
+// limited is a File read with the limit.
+type limited struct {
 	ctx  context.Context
 	f    *os.File
 	path string
@@ -71,16 +90,25 @@ type File struct {
 }
 
 // Open is os.Open with the limit; ctx is every later read's too.
-func Open(ctx context.Context, path string) (*File, error) {
-	f, err := Do(ctx, path, func() (*os.File, error) { return os.Open(path) })
+func Open(ctx context.Context, path string) (File, error) {
+	plain := direct(path)
+	open := func() (*os.File, error) { return os.Open(path) }
+	if !plain {
+		opened := open
+		open = func() (*os.File, error) { return Do(ctx, path, opened) }
+	}
+	f, err := open()
 	if err != nil {
 		return nil, err
 	}
-	return &File{ctx: ctx, f: f, path: path}, nil
+	if plain {
+		return f, nil
+	}
+	return &limited{ctx: ctx, f: f, path: path}, nil
 }
 
 // note remembers a read that was given up.
-func (f *File) note(err error) error {
+func (f *limited) note(err error) error {
 	if errors.Is(err, ErrAway) {
 		f.away.Store(true)
 	}
@@ -89,7 +117,7 @@ func (f *File) note(err error) error {
 
 // Err is ErrAway once a call on f was given up, else nil: what a decoder made
 // of the file then says nothing about it.
-func (f *File) Err() error {
+func (f *limited) Err() error {
 	if !f.away.Load() {
 		return nil
 	}
@@ -97,14 +125,14 @@ func (f *File) Err() error {
 }
 
 // Stat is the file's Stat.
-func (f *File) Stat() (os.FileInfo, error) {
+func (f *limited) Stat() (os.FileInfo, error) {
 	st, err := Do(f.ctx, f.path, f.f.Stat)
 	return st, f.note(err)
 }
 
 // ReadAt fills p from off. The bytes are read into a buffer of the call's own:
 // a call that was given up never writes into p later.
-func (f *File) ReadAt(p []byte, off int64) (n int, err error) {
+func (f *limited) ReadAt(p []byte, off int64) (n int, err error) {
 	for {
 		at, want := off+int64(n), min(len(p)-n, chunk)
 		part, err := Do(f.ctx, f.path, func() ([]byte, error) {
@@ -123,7 +151,7 @@ func (f *File) ReadAt(p []byte, off int64) (n int, err error) {
 }
 
 // Read reads at most one chunk.
-func (f *File) Read(p []byte) (int, error) {
+func (f *limited) Read(p []byte) (int, error) {
 	n, err := f.ReadAt(p[:min(len(p), chunk)], f.off)
 	f.off += int64(n)
 	if n > 0 && errors.Is(err, io.EOF) {
@@ -133,7 +161,7 @@ func (f *File) Read(p []byte) (int, error) {
 }
 
 // Seek sets where Read goes on.
-func (f *File) Seek(offset int64, whence int) (int64, error) {
+func (f *limited) Seek(offset int64, whence int) (int64, error) {
 	switch whence {
 	case io.SeekCurrent:
 		offset += f.off
@@ -153,7 +181,7 @@ func (f *File) Seek(offset int64, whence int) (int64, error) {
 
 // Close closes the file. Closing waits for every read of it, and a read that
 // was given up may be away for long: nobody waits for the close.
-func (f *File) Close() error {
+func (f *limited) Close() error {
 	go func() { _ = f.f.Close() }()
 	return nil
 }

@@ -105,13 +105,84 @@ const awayCaps = "?caps=avc,hvc,aac"
 var packagedRoutes = []string{"master.m3u8" + awayCaps, "v0/playlist.m3u8", "v0/init.mp4", "v0/seg-00001.m4s",
 	"v0/seg-00002.m4s", "a1/seg-00001.m4s", "s2/seg-00001.vtt"}
 
+// With one media root the storage is called as if internal/storage were not
+// there: every request makes the calls it always made, and each is waited for
+// as long as it takes.
+func TestWithOneRootTheStorageIsCalledDirectly(t *testing.T) {
+	captureLog(t)
+	l := stageLibrary(t)
+	pkg := l.version(libNew)
+	writeFiles(t, map[string]string{filepath.Join(pkg, "subs", "0.vtt"): "WEBVTT\n", filepath.Join(pkg, "subs", "0.srt"): "1\n",
+		filepath.Join(pkg, "subs", "0.ass"): assSample})
+	NameRoots(l.root)
+	t.Cleanup(func() { storage.SetRoots(nil) })
+	t.Cleanup(storage.SetLimit(time.Millisecond))
+	var calls atomic.Int32
+	var slow atomic.Bool
+	t.Cleanup(storage.SetBefore(func(path string) {
+		if strings.HasPrefix(path, l.root) {
+			calls.Add(1)
+			if slow.Load() {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	}))
+	h := &HLSHandler{Catalog: catalog.New(l.katalog.srv.URL), Packages: l.packages, MediaRoot: l.root}
+	k := newStyledKatalog(t, map[string]map[string]any{
+		"/api/v1/subtitles/vtt/asset": {"itemId": libItem, "path": filepath.Join(pkg, "subs", "0.vtt"), "format": "webvtt",
+			"styledPath": filepath.Join(pkg, "subs", "0.ass"), "styledFormat": "ass"},
+		"/api/v1/subtitles/srt/asset": {"itemId": libItem, "path": filepath.Join(pkg, "subs", "0.srt"), "format": "srt"},
+	}, map[string]string{libItem: pkg})
+	c := catalog.New(k.URL)
+	subs := styledRouter(&Handler{Catalog: c, Packages: NewResolver(c), MediaRoot: l.root})
+	p := &Handler{Catalog: h.Catalog, Packages: l.packages, MediaRoot: l.root, CacheDir: t.TempDir()}
+	for _, tc := range []struct {
+		path         string
+		first, again int32
+	}{
+		{"v0/playlist.m3u8", 7, 3},
+		{"v0/seg-00001.m4s", 3, 1},
+		{"v0/init.mp4", 1, 1}, // read for the playlist
+		{"v0/init.mp4?init=0123456789abcdef", 2, 2},
+		{"v0/iframes.m3u8", 2, 2},
+		{"s2/seg-00001.vtt", 2, 1},
+		{"v0/seg-99999.m4s", 2, 2},
+		{"info", 6, 3},
+		{"subs/vtt.vtt", 1, 1},
+		{"subs/vtt.ass", 3, 3},
+		{"subs/srt.vtt", 2, 2},
+	} {
+		want := 200
+		if strings.Contains(tc.path, "99999") {
+			want = 404
+		}
+		for i, n := range []int32{tc.first, tc.again, tc.again} {
+			slow.Store(i == 2)
+			calls.Store(0)
+			var w *httptest.ResponseRecorder
+			switch {
+			case strings.HasPrefix(tc.path, "subs/"):
+				w = fetch(subs, "/api/play/"+tc.path, nil)
+			case tc.path == "info":
+				w = getPlay(p, "/api/play/"+libItem+"/info"+awayCaps)
+			default:
+				w = get(h, "/api/play/"+libItem+"/"+tc.path)
+			}
+			if w.Code != want || calls.Load() != n {
+				t.Errorf("%s, request %d: %d in %d calls, want %d in %d", tc.path, i+1, w.Code, calls.Load(), want, n)
+			}
+		}
+	}
+}
+
 // A request held to a highest quality asks the package which renditions are
 // over it. With the root hung that cannot be read: the refusal is that the
 // storage is away, not that the rendition is too tall.
 func TestALimitedRequestOnAHungRootIsNotCalledTaller(t *testing.T) {
 	captureLog(t)
 	l := stageLibrary(t)
-	m := nameRoots(t, l.root, 250*time.Millisecond)
+	other, _ := secondRoot(t)
+	m := nameRoots(t, l.root+":"+other, 250*time.Millisecond)
 	h := &HLSHandler{Catalog: catalog.New(l.katalog.srv.URL), Packages: l.packages, MediaRoot: l.root}
 	url := "/api/play/" + libItem + "/v0/seg-00001.m4s"
 	// Without a limit: the package is known from here on, its record not read.
@@ -391,8 +462,7 @@ func TestSubtitleJobsOfOneRootLeaveAPlace(t *testing.T) {
 	}
 }
 
-// The one index builder and the Zap pool leave a root that does not answer
-// alone.
+// The one index builder leaves a root that does not answer alone.
 func TestBackgroundWorkLeavesAHungRootAlone(t *testing.T) {
 	captureLog(t)
 	l := stageLibrary(t)
@@ -409,15 +479,6 @@ func TestBackgroundWorkLeavesAHungRootAlone(t *testing.T) {
 	build()
 	if built != 1 {
 		t.Errorf("built %d times, want once: before the root hung", built)
-	}
-	// The pool's next item, on a root with a call that hangs.
-	m.hang(l.root)
-	if _, err := statMedia(filepath.Join(l.version(libNew), "package.json")); err == nil {
-		t.Fatal("the root answers")
-	}
-	was := m.calls.Load()
-	if entry := warmOneZapItem(h, libItem); entry != nil || m.calls.Load() != was {
-		t.Errorf("warmed %+v, asking the root %d times", entry, m.calls.Load()-was)
 	}
 }
 
@@ -534,7 +595,7 @@ func TestAMediaFileWhoseRootStopsBeforeTheBodyIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nameRoots(t, root, 250*time.Millisecond)
+	nameRoots(t, root+":"+t.TempDir(), 250*time.Millisecond)
 	held := make(chan struct{})
 	t.Cleanup(func() { close(held) })
 	var calls atomic.Int32
@@ -582,7 +643,7 @@ func TestAMediaFileIsReadOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nameRoots(t, root, time.Second)
+	nameRoots(t, root+":"+t.TempDir(), time.Second)
 	var calls atomic.Int32
 	t.Cleanup(storage.SetBefore(func(string) { calls.Add(1) }))
 	for _, tc := range []struct {

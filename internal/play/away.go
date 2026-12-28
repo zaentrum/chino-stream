@@ -48,7 +48,13 @@ func answeredAway(w http.ResponseWriter, err error) bool {
 // answer is begun, so that a root that stops answering there is a 503, not a
 // 200 that breaks off; later, a body that stops short of its length is an
 // error to the client.
+//
+// With one media root it is http.ServeFile.
 func serveMediaFile(w http.ResponseWriter, r *http.Request, path string, st os.FileInfo) {
+	if _, several := storage.Root(path); !several {
+		http.ServeFile(w, r, path)
+		return
+	}
 	f, err := storage.Open(r.Context(), path)
 	if answeredAway(w, err) {
 		return
@@ -77,7 +83,7 @@ const aheadBytes = 32 << 10
 // bytes at at already in hand. The size is the caller's: seeking asks the
 // storage nothing.
 type mediaBody struct {
-	f         *storage.File
+	f         storage.File
 	size, off int64
 	at        int64
 	ahead     []byte
@@ -158,7 +164,7 @@ func readMedia(path string) ([]byte, error) {
 	return storage.ReadFile(context.Background(), path)
 }
 
-func openMedia(path string) (*storage.File, error) {
+func openMedia(path string) (storage.File, error) {
 	return storage.Open(context.Background(), path)
 }
 

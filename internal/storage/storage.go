@@ -93,6 +93,19 @@ func SetRoots(media []string, other ...string) {
 	}
 }
 
+// direct reports whether a call on path is the plain one: with one media root
+// there is no other to keep free, and nothing here stands between the server
+// and its files.
+func direct(path string) bool {
+	if _, several := Root(path); several {
+		return false
+	}
+	if hook := before.Load(); hook != nil {
+		(*hook)(path)
+	}
+	return true
+}
+
 // Alias notes that the root at path is the folder real once its links are
 // followed: a file named by that folder is the root's.
 func Alias(real, path string) {
@@ -143,6 +156,9 @@ func Root(path string) (string, bool) {
 // Stalled reports whether a call on the root of path is over the limit and not
 // back: work nobody waits for leaves that root alone meanwhile.
 func Stalled(path string) bool {
+	if _, several := Root(path); !several {
+		return false
+	}
 	r := rootOf(path)
 	r.mu.Lock()
 	defer r.mu.Unlock()
