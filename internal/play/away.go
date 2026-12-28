@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/zaentrum/chino-stream/internal/storage"
 )
@@ -42,8 +44,10 @@ func answeredAway(w http.ResponseWriter, err error) bool {
 
 // serveMediaFile is http.ServeFile of a regular file under the media roots, st
 // its Stat: the same answer, its ranges and validators included, and 503 where
-// the root stops answering before a byte of the body was sent. The headers
-// wait for the first one.
+// the root does not answer. The first bytes of the body are read before the
+// answer is begun, so that a root that stops answering there is a 503, not a
+// 200 that breaks off; later, a body that stops short of its length is an
+// error to the client.
 func serveMediaFile(w http.ResponseWriter, r *http.Request, path string, st os.FileInfo) {
 	f, err := storage.Open(r.Context(), path)
 	if answeredAway(w, err) {
@@ -54,43 +58,94 @@ func serveMediaFile(w http.ResponseWriter, r *http.Request, path string, st os.F
 		return
 	}
 	defer f.Close()
-	held := &heldResponse{ResponseWriter: w}
-	// The size is st's: ServeContent's seeks ask the storage nothing.
-	http.ServeContent(held, r, filepath.Base(path), st.ModTime(), io.NewSectionReader(f, 0, st.Size()))
-	if held.sent {
-		return // a body that stops short of its length is an error to the client
-	}
-	if f.Err() != nil {
-		for _, h := range []string{"Accept-Ranges", "Content-Length", "Content-Range", "ETag", "Last-Modified"} {
-			w.Header().Del(h)
-		}
+	body := &mediaBody{f: f, size: st.Size(), at: firstByte(r.Header.Get("Range"), st.Size())}
+	if r.Method != http.MethodHead && errors.Is(body.readAhead(), storage.ErrAway) {
+		// What the caller set of the file does not describe the refusal.
+		w.Header().Del("ETag")
+		w.Header().Del("Last-Modified")
 		storageAway(w)
 		return
 	}
-	held.send()
+	http.ServeContent(w, r, filepath.Base(path), st.ModTime(), body)
 }
 
-// heldResponse keeps a status back until the body's first byte.
-type heldResponse struct {
-	http.ResponseWriter
-	status int
-	sent   bool
+// aheadBytes is what is read of a body before its answer is begun: as much as
+// one read of its copy.
+const aheadBytes = 32 << 10
+
+// mediaBody is the file f of size bytes as http.ServeContent reads it, the
+// bytes at at already in hand. The size is the caller's: seeking asks the
+// storage nothing.
+type mediaBody struct {
+	f         *storage.File
+	size, off int64
+	at        int64
+	ahead     []byte
 }
 
-func (h *heldResponse) WriteHeader(status int) { h.status = status }
-
-func (h *heldResponse) send() {
-	h.sent = true
-	if h.status != 0 {
-		h.ResponseWriter.WriteHeader(h.status)
+// readAhead reads the bytes at at; an error other than the storage's being
+// away is left for the read that meets it again.
+func (b *mediaBody) readAhead() error {
+	n := min(aheadBytes, b.size-b.at)
+	if n <= 0 {
+		return nil
 	}
+	p := make([]byte, n)
+	got, err := b.f.ReadAt(p, b.at)
+	b.ahead = p[:got]
+	return err
 }
 
-func (h *heldResponse) Write(p []byte) (int, error) {
-	if !h.sent {
-		h.send()
+func (b *mediaBody) Read(p []byte) (int, error) {
+	if i := b.off - b.at; i >= 0 && i < int64(len(b.ahead)) {
+		n := copy(p, b.ahead[i:])
+		b.off += int64(n)
+		return n, nil
 	}
-	return h.ResponseWriter.Write(p)
+	if b.off >= b.size {
+		return 0, io.EOF
+	}
+	n, err := b.f.ReadAt(p[:min(int64(len(p)), b.size-b.off)], b.off)
+	b.off += int64(n)
+	if n > 0 && errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return n, err
+}
+
+func (b *mediaBody) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekCurrent:
+		offset += b.off
+	case io.SeekEnd:
+		offset += b.size
+	}
+	if offset < 0 {
+		return 0, errors.New("seek before the start of the file")
+	}
+	b.off = offset
+	return offset, nil
+}
+
+// firstByte is where the body of a file of size bytes begins for a request
+// with the Range header rng: its first range's start, else 0.
+func firstByte(rng string, size int64) int64 {
+	spec, ok := strings.CutPrefix(rng, "bytes=")
+	if !ok {
+		return 0
+	}
+	spec, _, _ = strings.Cut(spec, ",")
+	from, to, _ := strings.Cut(strings.TrimSpace(spec), "-")
+	if from == "" { // the last bytes
+		if n, err := strconv.ParseInt(to, 10, 64); err == nil && n > 0 {
+			return max(0, size-n)
+		}
+		return 0
+	}
+	if n, err := strconv.ParseInt(from, 10, 64); err == nil && n > 0 {
+		return n
+	}
+	return 0
 }
 
 // statMedia, readMedia and openMedia are os.Stat, os.ReadFile and os.Open of a

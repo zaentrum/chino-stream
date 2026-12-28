@@ -1,11 +1,13 @@
 package play
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -536,21 +538,72 @@ func TestAMediaFileWhoseRootStopsBeforeTheBodyIsRefused(t *testing.T) {
 	held := make(chan struct{})
 	t.Cleanup(func() { close(held) })
 	var calls atomic.Int32
-	// The open and the first look at the file's kind are answered, the read of
-	// the body is not.
-	t.Cleanup(storage.SetBefore(func(string) {
-		if calls.Add(1) > 2 {
-			<-held
+	for i, rng := range []string{"", "bytes=4-", "bytes=-3"} {
+		// The open is answered, no read is.
+		calls.Store(0)
+		t.Cleanup(storage.SetBefore(func(string) {
+			if calls.Add(1) > 1 {
+				<-held
+			}
+		}))
+		// A file of its own each time: one with a call that hangs is refused
+		// its next one at once.
+		again := filepath.Join(root, "b"+strconv.Itoa(i)+".sup")
+		if err := os.Link(file, again); err != nil {
+			t.Fatal(err)
 		}
-	}))
-	w := httptest.NewRecorder()
-	w.Header().Set("ETag", `"e"`)
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	answers(t, "the file", func() { serveMediaFile(w, httptest.NewRequest(http.MethodGet, "/a.sup", nil), file, st) })
-	refusedAway(t, "the file", w)
-	for _, name := range []string{"ETag", "Last-Modified", "Content-Length", "Accept-Ranges"} {
-		if v := w.Header().Get(name); v != "" {
-			t.Errorf("%s %q left of the file's answer", name, v)
+		req := httptest.NewRequest(http.MethodGet, "/a.sup", nil)
+		if rng != "" {
+			req.Header.Set("Range", rng)
+		}
+		w := httptest.NewRecorder()
+		w.Header().Set("ETag", `"e"`)
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		answers(t, "the file "+rng, func() { serveMediaFile(w, req, again, st) })
+		refusedAway(t, "the file "+rng, w)
+		for _, name := range []string{"ETag", "Last-Modified", "Content-Length", "Accept-Ranges"} {
+			if v := w.Header().Get(name); v != "" {
+				t.Errorf("%s: %s %q left of the file's answer", rng, name, v)
+			}
+		}
+	}
+}
+
+// What is read before the answer is begun is not read again: a file costs its
+// open and one call for every 32 KiB of the body asked for.
+func TestAMediaFileIsReadOnce(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "a.sup")
+	content := bytes.Repeat([]byte("0123456789"), 10_000)
+	if err := os.WriteFile(file, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nameRoots(t, root, time.Second)
+	var calls atomic.Int32
+	t.Cleanup(storage.SetBefore(func(string) { calls.Add(1) }))
+	for _, tc := range []struct {
+		rng   string
+		body  []byte
+		calls int32
+	}{
+		{"", content, 1 + 4},
+		{"bytes=50000-50009", content[50000:50010], 1 + 1},
+		{"bytes=-10", content[len(content)-10:], 1 + 1},
+	} {
+		calls.Store(0)
+		req := httptest.NewRequest(http.MethodGet, "/a.sup", nil)
+		if tc.rng != "" {
+			req.Header.Set("Range", tc.rng)
+		}
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		serveMediaFile(w, req, file, st)
+		if !bytes.Equal(w.Body.Bytes(), tc.body) || calls.Load() != tc.calls {
+			t.Errorf("%q: %d bytes in %d calls, want %d in %d", tc.rng, w.Body.Len(), calls.Load(), len(tc.body), tc.calls)
 		}
 	}
 }
