@@ -8,10 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/zaentrum/chino-stream/internal/names"
 )
 
 // ErrNotFound mirrors katalog-api's 404 — the item exists or it doesn't have
@@ -24,6 +25,7 @@ var ErrNotFound = errors.New("item has no playback asset")
 type Client struct {
 	baseURL string
 	http    *http.Client
+	volumes names.Table // what a name's volume is here (names.go)
 }
 
 // New constructs a client. baseURL example: http://katalog-api.zaentrum.svc.cluster.local
@@ -31,12 +33,14 @@ func New(baseURL string) *Client {
 	return &Client{
 		baseURL: baseURL,
 		http:    &http.Client{Timeout: 5 * time.Second},
+		volumes: names.DefaultTable(),
 	}
 }
 
 // Asset is the wire shape returned by katalog-api /api/v1/items/{id}/asset.
 type Asset struct {
 	Path      string `json:"path"`
+	File      File   `json:"-"` // how Path was named (names.go)
 	IsPrimary bool   `json:"isPrimary"`
 }
 
@@ -55,6 +59,9 @@ type SubtitleAsset struct {
 	// for a player that draws styles; empty for a subtitle without one.
 	StyledPath   string `json:"styledPath,omitempty"`
 	StyledFormat string `json:"styledFormat,omitempty"`
+	// How Path and StyledPath were named (names.go).
+	File       File `json:"-"`
+	StyledFile File `json:"-"`
 }
 
 // FontAsset mirrors katalog-api /api/v1/fonts/{id}/asset: a font file of the
@@ -64,6 +71,7 @@ type SubtitleAsset struct {
 type FontAsset struct {
 	ItemID string `json:"itemId"`
 	Path   string `json:"path"`
+	File   File   `json:"-"` // how Path was named (names.go)
 	Format string `json:"format,omitempty"`
 }
 
@@ -87,6 +95,7 @@ func (c *Client) SubtitleAssetByID(ctx context.Context, subID, bearer string) (S
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set(HeaderFileNames, "1")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return SubtitleAsset{}, err
@@ -98,12 +107,12 @@ func (c *Client) SubtitleAssetByID(ctx context.Context, subID, bearer string) (S
 		if err := json.NewDecoder(resp.Body).Decode(&a); err != nil {
 			return SubtitleAsset{}, fmt.Errorf("decode: %w", err)
 		}
+		c.decoded(resp, &a)
 		return a, nil
 	case http.StatusNotFound:
 		return SubtitleAsset{}, ErrNotFound
 	default:
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return SubtitleAsset{}, fmt.Errorf("katalog-api %s: %d %s", u, resp.StatusCode, string(body))
+		return SubtitleAsset{}, failed(u, resp)
 	}
 }
 
@@ -118,9 +127,7 @@ func (c *Client) PrimaryAssetPath(ctx context.Context, itemID, bearer string) (s
 	return a.Path, nil
 }
 
-// PrimaryAsset is the full-shape variant — currently only used for tests
-// that want to assert isPrimary. Production code goes through
-// PrimaryAssetPath.
+// PrimaryAsset is the full shape: the path, how it was named, isPrimary.
 func (c *Client) PrimaryAsset(ctx context.Context, itemID, bearer string) (Asset, error) {
 	var a Asset
 	err := c.getJSON(ctx, fmt.Sprintf("/api/v1/items/%s/asset", url.PathEscape(itemID)), bearer, &a)
@@ -178,6 +185,7 @@ type PictureArea struct {
 type PackageRef struct {
 	VersionID   string    `json:"versionId"`
 	Dir         string    `json:"dir"`
+	File        File      `json:"-"`      // how Dir was named (names.go)
 	Record      string    `json:"record"` // "package.json" | "manifest.json"
 	CompletedAt time.Time `json:"completedAt"`
 }
@@ -186,6 +194,7 @@ type PackageRef struct {
 // library.
 type Original struct {
 	Path     string `json:"path"`
+	File     File   `json:"-"` // how Path was named (names.go)
 	SourceID string `json:"sourceId"`
 }
 
@@ -196,6 +205,7 @@ type ExtraPlayback struct {
 	ExtraID     string       `json:"extraId"`
 	ItemID      string       `json:"itemId"`
 	Dir         string       `json:"dir"`
+	File        File         `json:"-"`      // how Dir was named (names.go)
 	Record      string       `json:"record"` // "package.json" | "manifest.json"
 	PackagedAt  time.Time    `json:"packagedAt"`
 	PictureArea *PictureArea `json:"pictureArea,omitempty"`
@@ -246,6 +256,7 @@ func (c *Client) getJSON(ctx context.Context, path, bearer string, v any) error 
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set(HeaderFileNames, "1")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -256,11 +267,11 @@ func (c *Client) getJSON(ctx context.Context, path, bearer string, v any) error 
 		if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
 			return fmt.Errorf("decode %s: %w", u, err)
 		}
+		c.decoded(resp, v)
 		return nil
 	case http.StatusNotFound:
 		return ErrNotFound
 	default:
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("katalog-api %s: %d %s", u, resp.StatusCode, string(body))
+		return failed(u, resp)
 	}
 }
