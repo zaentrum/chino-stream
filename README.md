@@ -23,6 +23,7 @@ internal/catalog/client.go      # thin HTTP client to the catalog API
 internal/mkv/                   # Matroska: header, tracks, Cues and blocks by byte range
 internal/streamcopy/            # an original's tracks copied into CMAF: its index, its segments
 internal/storage/               # reads of the media roots; with several, each with a limit
+internal/names/                 # a file's name (volume and path) and this service's mount table
 internal/play/                  # playback core
   resolve.go                    #   where an item's or an extra's package is (katalog-api, cached)
   packaged.go                   #   pre-packaged CMAF byte-range serving
@@ -343,6 +344,51 @@ package.
 
 The live worker answers the same for its roots, and chino-stream passes that
 on.
+
+## Files by their name
+
+chino-stream asks katalog-api with `Zaentrum-File-Names: 1`. An answer that
+carries the header names each file and package folder as
+`<volume>:/path-from-the-volume's-top`; an answer without it gives full paths,
+used as they are. Each answer says for itself.
+
+- `MEDIA_VOLUMES` says where this service has each volume:
+  `media=/var/lib/katalog,fast=/mnt/fast`. Unset, `media` is
+  `/var/lib/katalog` and any other volume `/var/lib/katalog-volumes/<volume>`.
+  A table that cannot be read stops the start.
+- A name is turned into a path when the answer is read. Caches, locks and
+  joined calls are kept by that path, which says the volume: two storages that
+  hold the same path stay two files.
+- With `MEDIA_ROOT` set, a named original or subtitle lies under it, as a full
+  path does; unset, under one of the table's places. A named package folder
+  lies under `MEDIA_ROOT`, a volume's place or the package store. A link that
+  leads out is refused, also with one storage.
+- With `MEDIA_ROOT` unset, each volume beside `media` is a storage of its own,
+  with `.storage.json` at its top ([above](#a-storage-that-is-away)). With it
+  set, the storages are its folders.
+- A volume that is not mounted here, or whose storage is away, answers 503
+  `storage-away`; the log names the volume. A name that cannot be read is
+  refused as a path outside the roots is. No answer to a player names a volume,
+  a path or a file.
+- A named original or subtitle is looked at once, and again only when another
+  file is there; a library version's folder until it is found complete, and a
+  package folder from before the library at most once in 5 minutes.
+- A named package folder whose look ends in an error of the system (a stale
+  handle, a failed read) is neither served nor called missing: the title plays
+  from its original, and one that has none answers 500. The log names the title
+  and the volume.
+
+The live worker is sent names while its `/v1/status` says `"fileNames": 1`, else
+full paths; the status is asked every 30 s, one request at a time, and one that
+cannot be read leaves what was last said of names. It needs the same volumes in
+its own `MEDIA_VOLUMES`. A worker that answers `bad-request` to a name (one from
+before names, gone back to, or one of two releases behind one address) is sent
+the full path at once. Where that one is accepted, no names are sent until the
+status is asked again, so a mix of releases serves. A full path on no volume of
+the table is sent as it is.
+
+**Which rolls first.** Any order: each side reads full paths from, and sends them
+to, one that is older.
 
 ## What an original plays as
 
@@ -948,7 +994,8 @@ All config is environment-driven (defaults in parentheses):
 |------------------------|------------------------------------------------------|
 | `LISTEN_ADDR`          | `:8080`                                              |
 | `KATALOG_API_BASE_URL` | `http://katalog-api.zaentrum.svc.cluster.local`      |
-| `MEDIA_ROOT`           | `/var/lib/katalog/media` (the library's share, `/var/lib/katalog`, in the library); several folders are separated by a colon, as `LIVE_WORKER_MEDIA_ROOTS` of the live worker, and a path must then lie in one of them once its links are followed; an original outside them (with several roots, links included) is never opened, and its title plays from its package if it has one |
+| `MEDIA_ROOT`           | `/var/lib/katalog/media` (the library's share, `/var/lib/katalog`, in the library); several folders are separated by a colon, as `LIVE_WORKER_MEDIA_ROOTS` of the live worker, and a path must then lie in one of them once its links are followed; an original outside them (with several roots, links included) is never opened, and its title plays from its package if it has one. Unset, files [by their name](#files-by-their-name) are held to the volumes of `MEDIA_VOLUMES` instead |
+| `MEDIA_VOLUMES`        | `media=/var/lib/katalog`, any other volume `/var/lib/katalog-volumes/<volume>` — where this service has each volume ([above](#files-by-their-name)) |
 | `HLS_CACHE_DIR`        | `/var/cache/katalog-hls`                             |
 | `OIDC_ISSUER`          | `https://sso.example.com/realms/zaentrum`            |
 | `OIDC_AUDIENCE`        | `chino-web`                                           |
