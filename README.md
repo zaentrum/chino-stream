@@ -316,6 +316,13 @@ package.
   that call, and what it brings back late is kept for a minute: a player that
   asks again after a 503 gets it. On a storage that takes 12 seconds for every
   call, a packaged title plays, each new file at the second or third try.
+- A call that is under way for a second or longer goes on as well when the
+  client leaves, and is kept the same way: a player that gives a segment up and
+  asks again gets it. A call still waiting for its turn ends with its client.
+- Of a late call, its result is kept, or that the file is not there. Any other
+  error answers who waits for it and is forgotten.
+- A file written again at the same path within a minute after a late read of it
+  is served as it was for that minute.
 - At most 16 calls of one root run at once, so at most 16 are ever left
   waiting; the next one waits its turn while calls of the root come back. Only
   a root with 16 calls over the limit is refused at once.
