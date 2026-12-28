@@ -79,8 +79,9 @@ const (
 	livePrefetchDeadline = 30 * time.Second  // a segment ahead of the play head
 	liveSubtitleDeadline = 120 * time.Second // a subtitle stream on a worker without subtitle slots
 	liveGrace            = 2 * time.Second
-	// liveLaneTTL is how long the worker's word on its subtitle slots is
-	// believed; liveLaneRetry how soon it is asked again when it gave none.
+	// liveLaneTTL is how long the worker's status is believed, its subtitle
+	// slots and whether it reads files' names (named.go); liveLaneRetry how
+	// soon it is asked again when it gave none.
 	liveLaneTTL   = 30 * time.Second
 	liveLaneRetry = 5 * time.Second
 	// liveUnreachableRetry is how long after a refused or reset connection (the
@@ -196,15 +197,18 @@ func (lw *LiveWorker) output(ctx context.Context, kind string, req api.Request) 
 		track = api.TrackVideo
 	}
 	var out *client.Output
-	err := lw.retrying(ctx, kind, track, req.Priority, lw.deadline(kind, req.Priority), func(cctx context.Context, remaining time.Duration) error {
-		req.DeadlineMs = max(1, int(remaining.Milliseconds()))
-		var err error
-		if kind == api.KindInit {
-			out, err = lw.client.Init(cctx, req)
-		} else {
-			out, err = lw.client.Segment(cctx, req)
-		}
-		return err
+	err := lw.sending(ctx, req.Source, func(src api.Source) error {
+		req.Source = src
+		return lw.retrying(ctx, kind, track, req.Priority, lw.deadline(kind, req.Priority), func(cctx context.Context, remaining time.Duration) error {
+			req.DeadlineMs = max(1, int(remaining.Milliseconds()))
+			var err error
+			if kind == api.KindInit {
+				out, err = lw.client.Init(cctx, req)
+			} else {
+				out, err = lw.client.Segment(cctx, req)
+			}
+			return err
+		})
 	})
 	return out, err
 }
@@ -213,11 +217,14 @@ func (lw *LiveWorker) output(ctx context.Context, kind string, req api.Request) 
 // budget.
 func (lw *LiveWorker) subtitleVTT(ctx context.Context, req api.SubtitleRequest, budget time.Duration) ([]byte, error) {
 	var vtt []byte
-	err := lw.retrying(ctx, api.KindSubtitle, "subtitle", api.PriorityPlayhead, budget, func(cctx context.Context, remaining time.Duration) error {
-		req.DeadlineMs = max(1, int(remaining.Milliseconds()))
-		var err error
-		vtt, err = lw.client.Subtitle(cctx, req)
-		return err
+	err := lw.sending(ctx, req.Source, func(src api.Source) error {
+		req.Source = src
+		return lw.retrying(ctx, api.KindSubtitle, "subtitle", api.PriorityPlayhead, budget, func(cctx context.Context, remaining time.Duration) error {
+			req.DeadlineMs = max(1, int(remaining.Milliseconds()))
+			var err error
+			vtt, err = lw.client.Subtitle(cctx, req)
+			return err
+		})
 	})
 	return vtt, err
 }
@@ -327,44 +334,92 @@ func liveError(w http.ResponseWriter, err error, what string) {
 	}
 }
 
-// liveSubtitleLane caches what the worker says of its subtitle slots.
+// liveSubtitleLane caches what the worker's status says: its subtitle slots,
+// and whether it reads files' names.
 type liveSubtitleLane struct {
-	mu    sync.Mutex
-	until time.Time
-	slots int
+	mu     sync.Mutex
+	until  time.Time
+	slots  int
+	names  bool
+	asking chan struct{} // closed when the question under way ends; nil: none
+	asked  bool          // a question has ended
 }
 
 // subtitleSlots is the number of slots the worker has for subtitle jobs alone
 // (the lane "subtitle" of its /v1/status): 0 for a worker without them, an
 // older one or one configured so, and for one that does not answer.
 func (lw *LiveWorker) subtitleSlots(ctx context.Context) int {
+	slots, _ := lw.status(ctx)
+	return slots
+}
+
+// readsNames says whether the worker's status says it reads a source given as
+// a file's name ("fileNames": 1); not one from before names, nor one that does
+// not answer.
+func (lw *LiveWorker) readsNames(ctx context.Context) bool {
+	_, names := lw.status(ctx)
+	return names
+}
+
+// leaveNames takes the worker for one that reads no names until its status is
+// asked again (named.go, sending).
+func (lw *LiveWorker) leaveNames() {
 	l := &lw.lane
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if time.Now().Before(l.until) {
-		return l.slots
+	l.names = false
+}
+
+// status is what the worker's /v1/status said within the last laneTTL. One
+// caller asks at a time: meanwhile the others go by the last answer, and only
+// while there has been none do they wait for it. A status that cannot be read
+// says nothing of the names: they stay as last said (none yet: none).
+func (lw *LiveWorker) status(ctx context.Context) (slots int, names bool) {
+	l := &lw.lane
+	l.mu.Lock()
+	if time.Now().Before(l.until) || l.asking != nil && l.asked {
+		defer l.mu.Unlock()
+		return l.slots, l.names
 	}
+	if asking := l.asking; asking != nil {
+		l.mu.Unlock()
+		select {
+		case <-asking:
+		case <-ctx.Done():
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.slots, l.names
+	}
+	asking := make(chan struct{})
+	l.asking = asking
+	l.mu.Unlock()
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lw.grace)
 	defer cancel()
 	var st struct {
-		Lanes []struct {
+		FileNames int `json:"fileNames"`
+		Lanes     []struct {
 			Name  string `json:"name"`
 			Slots int    `json:"slots"`
 		} `json:"lanes"`
 	}
 	status, err := lw.client.GetJSON(cctx, "/v1/status", &st)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	defer close(asking)
+	l.asking, l.asked = nil, true
 	if err != nil || status != http.StatusOK {
 		log.Printf("live worker: no status (status %d, %v)", status, err)
 		l.slots, l.until = 0, time.Now().Add(min(lw.laneTTL, liveLaneRetry))
-		return 0
+		return l.slots, l.names
 	}
-	l.slots, l.until = 0, time.Now().Add(lw.laneTTL)
+	l.slots, l.names, l.until = 0, st.FileNames == 1, time.Now().Add(lw.laneTTL)
 	for _, lane := range st.Lanes {
 		if lane.Name == "subtitle" {
 			l.slots = lane.Slots
 		}
 	}
-	return l.slots
+	return l.slots, l.names
 }
 
 // liveReadiness caches the worker's /readyz.

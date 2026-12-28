@@ -15,6 +15,8 @@ import (
 
 	"github.com/zaentrum/live-worker/api"
 	"github.com/zaentrum/live-worker/cmaf"
+
+	rule "github.com/zaentrum/chino-stream/internal/names"
 )
 
 // fakeWorker is a live worker for the tests: an httptest server speaking the
@@ -39,6 +41,14 @@ type fakeWorker struct {
 	// subSlots are the slots /v1/status says are for subtitle jobs alone; 0:
 	// no such lane, as an older worker says.
 	subSlots int
+	// names makes /v1/status say "fileNames": 1, and mount is the table of
+	// a worker that reads them; without it a name is refused, as a worker
+	// from before names refuses it.
+	names bool
+	mount *rule.Table
+	// onStatus, when set, is run for each question of the status; what it
+	// answers other than 0 is the answer's status.
+	onStatus func() int
 }
 
 // workerCall is one call the fake got, decoded.
@@ -105,35 +115,70 @@ func (f *fakeWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/status" {
 		f.mu.Lock()
-		slots := f.subSlots
+		slots, names, on := f.subSlots, f.names, f.onStatus
 		f.mu.Unlock()
+		if on != nil {
+			if code := on(); code != 0 {
+				w.WriteHeader(code)
+				return
+			}
+		}
 		lanes := []map[string]any{{"name": "gpu", "slots": 4}, {"name": "cpu", "slots": 2}}
 		if slots > 0 {
 			lanes = append(lanes, map[string]any{"name": "subtitle", "slots": slots})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ready": true, "lanes": lanes})
+		status := map[string]any{"ready": true, "lanes": lanes}
+		if names {
+			status["fileNames"] = 1
+		}
+		_ = json.NewEncoder(w).Encode(status)
 		return
 	}
 	c := workerCall{path: r.URL.Path, auth: r.Header.Get("Authorization"), at: time.Now()}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
+	f.mu.Lock()
+	mount := f.mount
+	f.mu.Unlock()
+	// local makes a name the source's path at this worker's own places.
+	var sent api.Source
+	local := func(s *api.Source) {
+		sent = *s
+		for _, v := range []*string{&s.Path, &s.Rendition} {
+			if named, _ := rule.IsName(*v); named && mount != nil {
+				*v, _ = mount.Path(*v)
+			}
+		}
+	}
 	var err error
 	switch r.URL.Path {
 	case "/v1/segment":
 		if err = dec.Decode(&c.req); err == nil {
+			local(&c.req.Source)
 			err = c.req.Normalize(api.KindSegment)
 		}
 	case "/v1/init":
 		if err = dec.Decode(&c.req); err == nil {
+			local(&c.req.Source)
 			err = c.req.Normalize(api.KindInit)
 		}
 	case "/v1/subtitle":
 		if err = dec.Decode(&c.sub); err == nil {
+			local(&c.sub.Source)
 			err = c.sub.Normalize()
 		}
 	default:
 		http.NotFound(w, r)
 		return
+	}
+	// What is kept of the call is the source as it was sent; what is read is
+	// the file it says.
+	src := c.req.Source.Key()
+	if r.URL.Path == "/v1/subtitle" {
+		src = c.sub.Source.Path
+		c.sub.Source = sent
+	} else {
+		c.req.Source = sent
 	}
 	f.mu.Lock()
 	f.calls = append(f.calls, c)
@@ -155,10 +200,6 @@ func (f *fakeWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		fakeFail(w, http.StatusBadRequest, api.ErrorBody{Error: err.Error(), Class: api.ClassBad})
 		return
-	}
-	src := c.req.Source.Key()
-	if c.path == "/v1/subtitle" {
-		src = c.sub.Source.Path
 	}
 	if _, err := os.Stat(src); err != nil {
 		fakeFail(w, http.StatusUnprocessableEntity, api.ErrorBody{Error: err.Error(), Class: api.ClassSource, Scope: api.ScopeSource})

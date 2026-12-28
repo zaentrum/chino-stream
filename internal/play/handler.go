@@ -154,28 +154,35 @@ func (h *Handler) SidecarSubtitle(w http.ResponseWriter, r *http.Request) {
 	if heldElsewhere(w, r, a.ItemID) {
 		return
 	}
-	clean := filepath.Clean(a.Path)
+	clean, named := filepath.Clean(a.Path), a.File
 	// VobSub sibling: a request for /{id}.sub maps to the .sub file
 	// next to the catalog row's .idx path. Anything else uses the
 	// stored path directly.
 	reqExt := strings.ToLower(filepath.Ext(r.URL.Path))
 	if a.Format == "vobsub" && reqExt == ".sub" {
 		clean = strings.TrimSuffix(clean, filepath.Ext(clean)) + ".sub"
+		if named.Named() {
+			named.Name = strings.TrimSuffix(named.Name, filepath.Ext(named.Name)) + ".sub"
+		}
 	}
 	// Allow under the media root — the library's share, which holds the
 	// versions' subtitles (versions/<id>/subs/), the copies of the sidecar
 	// files next to an original (sources/<id>/) and the arrivals — or in the
 	// package store a deployment whose media root is still its old media/
 	// folder serves its packages' subtitles from.
-	clean, ok, err := h.servable(clean)
+	clean, ok, err := h.subtitleUnder(clean, named)
 	if answeredAway(w, err) {
 		return
+	}
+	var st os.FileInfo
+	if ok {
+		st, err = h.statSubtitle(r.Context(), clean, named)
+		ok = !errors.Is(err, errOutsideRoots)
 	}
 	if !ok {
 		http.Error(w, "subtitle path outside allowed roots", http.StatusForbidden)
 		return
 	}
-	st, err := storage.Stat(r.Context(), clean)
 	if err != nil {
 		mediaError(w, err, "subtitle file missing")
 		return
@@ -247,7 +254,7 @@ func (h *Handler) StyledSubtitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported styled subtitle format "+a.StyledFormat, http.StatusBadGateway)
 		return
 	}
-	h.servePackageFile(w, r, a.ItemID, a.StyledPath, "subs", ctype, "private, max-age=31536000, immutable")
+	h.servePackageFile(w, r, a.ItemID, a.StyledPath, a.StyledFile, "subs", ctype, "private, max-age=31536000, immutable")
 }
 
 // fontMIME is the wire MIME of a package's font file by the catalog's format
@@ -294,15 +301,16 @@ func (h *Handler) Font(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported font format "+a.Format, http.StatusBadGateway)
 		return
 	}
-	h.servePackageFile(w, r, a.ItemID, a.Path, filepath.Join("subs", "fonts"), ctype, "private, max-age=86400")
+	h.servePackageFile(w, r, a.ItemID, a.Path, a.File, filepath.Join("subs", "fonts"), ctype, "private, max-age=86400")
 }
 
-// servePackageFile serves path, a file of the folder sub of a package of the
-// item itemID (packageFile), as ctype, cached as cache says, its bytes taken
-// for nothing but ctype (nosniff), with a validator a browser's revalidation
-// is answered 304 by.
-func (h *Handler) servePackageFile(w http.ResponseWriter, r *http.Request, itemID, path, sub, ctype, cache string) {
-	real, err := h.packageFile(r.Context(), itemID, path, sub)
+// servePackageFile serves path, named as f says, a file of the folder sub of a
+// package of the item itemID (packageFile), as ctype, cached as cache says, its
+// bytes taken for nothing but ctype (nosniff), with a validator a browser's
+// revalidation is answered 304 by.
+func (h *Handler) servePackageFile(w http.ResponseWriter, r *http.Request, itemID, path string, f catalog.File,
+	sub, ctype, cache string) {
+	real, err := h.packageFileOf(r.Context(), itemID, path, f, sub)
 	var ofFile *fs.PathError
 	switch {
 	case errors.Is(err, errOutsidePackage):
@@ -345,15 +353,43 @@ var errOutsidePackage = errors.New("outside the title's package")
 // It answers fs.ErrNotExist for a file that is not there, errOutsidePackage
 // for one anywhere else.
 func (h *Handler) packageFile(ctx context.Context, itemID, path, sub string) (string, error) {
+	return h.packageFileOf(ctx, itemID, path, catalog.File{}, sub)
+}
+
+// packageFileOf is packageFile of a path named as f says.
+func (h *Handler) packageFileOf(ctx context.Context, itemID, path string, f catalog.File, sub string) (string, error) {
+	roots := mediaRoots(h.MediaRoot)
+	if f.Named() {
+		if f.Fault != nil {
+			if away := faulted(f); away != nil {
+				return "", &fs.PathError{Op: "stat", Path: f.Name, Err: away}
+			}
+			return "", errOutsidePackage
+		}
+		ensureRoot(f.Name)
+		roots = namedRoots()
+	}
 	real, err := storage.EvalSymlinks(ctx, filepath.Clean(path))
 	if err != nil {
+		if f.Named() && notThere(err) {
+			// A volume that is not there says nothing of the file.
+			if why := lookAt(ctx, f.Name, path, packageRoots()); errors.Is(why, storage.ErrAway) {
+				return "", &fs.PathError{Op: "stat", Path: f.Name, Err: why}
+			}
+		}
+		if f.Named() {
+			return "", awayOf(f.Name, err)
+		}
 		return "", err
 	}
-	if ok, err := h.servableResolved(filepath.Clean(path), real); err != nil {
+	if ok, err := servableResolved(filepath.Clean(path), real, roots); err != nil {
 		return "", err
 	} else if !ok {
 		return "", errOutsidePackage
 	}
+	// A package of the item on a volume that is not mounted: whether the file
+	// is its, nothing can tell.
+	var away error
 	for _, again := range []bool{false, true} {
 		pb, err := h.Packages.item(ctx, itemID, again)
 		if errors.Is(err, catalog.ErrNotFound) {
@@ -367,6 +403,12 @@ func (h *Handler) packageFile(ctx context.Context, itemID, path, sub string) (st
 			refs = append(refs, *pb.Package)
 		}
 		for _, ref := range refs {
+			if ref.File.Fault != nil {
+				if why := faulted(ref.File); why != nil {
+					away = why
+				}
+				continue
+			}
 			dir, err := storage.EvalSymlinks(ctx, filepath.Join(ref.Dir, sub))
 			if unheard(err) != nil {
 				return "", err
@@ -376,13 +418,40 @@ func (h *Handler) packageFile(ctx context.Context, itemID, path, sub string) (st
 			}
 		}
 	}
+	if away != nil {
+		return "", &fs.PathError{Op: "stat", Path: path, Err: away}
+	}
 	return "", errOutsidePackage
 }
 
 // servableResolved is servable of a path whose links are followed, each root
 // with its own followed too; written is the path as it was named.
-func (h *Handler) servableResolved(written, real string) (bool, error) {
-	return underAnyResolved(written, real, append([]string{legacyPackageStore}, mediaRoots(h.MediaRoot)...))
+func servableResolved(written, real string, roots []string) (bool, error) {
+	return underAnyResolved(written, real, append([]string{legacyPackageStore}, roots...))
+}
+
+// subtitleUnder is servable of a subtitle's file the catalog names, f saying
+// how it was named.
+func (h *Handler) subtitleUnder(clean string, f catalog.File) (file string, ok bool, err error) {
+	if !f.Named() {
+		return h.servable(clean)
+	}
+	if f.Fault != nil {
+		return clean, false, faulted(f)
+	}
+	ensureRoot(f.Name)
+	file, ok, err = heldTo(clean, append([]string{legacyPackageStore}, namedRoots()...), len(byName.set) > 1)
+	return file, ok, awayOf(f.Name, err)
+}
+
+// statSubtitle is the Stat of the file subtitleUnder answered, and the rule's
+// look at a named one (errOutsideRoots for links that lead out).
+func (h *Handler) statSubtitle(ctx context.Context, file string, f catalog.File) (os.FileInfo, error) {
+	stat := func() (os.FileInfo, error) { return storage.Stat(ctx, file) }
+	if !f.Named() {
+		return stat()
+	}
+	return lookedStat(ctx, "subtitle", f.Name, file, append([]string{legacyPackageStore}, namedRoots()...), stat)
 }
 
 // servable is the file to open for a clean path a subtitle of a package is
@@ -441,7 +510,7 @@ func (h *Handler) EmbeddedSubtitle(w http.ResponseWriter, r *http.Request) {
 		// own, the package's sub<idx>.
 		h.serveSubtitleExtract(w, r, src.pkg.path(sub.Path), 0, src.key+"/sub"+idxStr, itemID+"#sub:"+idxStr)
 	}
-	path, err := h.Catalog.PrimaryAssetPath(r.Context(), itemID, bearerFrom(r))
+	asset, err := h.Catalog.PrimaryAsset(r.Context(), itemID, bearerFrom(r))
 	if err != nil {
 		if errors.Is(err, catalog.ErrNotFound) {
 			if h.noOriginal(w, r, itemID, fromPackage) {
@@ -453,16 +522,16 @@ func (h *Handler) EmbeddedSubtitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "db: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	clean, ok, err := underMediaRoot(h.MediaRoot, path)
-	if err == nil {
-		if !ok {
-			h.outsideRoots(w, r, itemID, path, fromPackage)
-			return
-		}
-		_, err = statSource(clean)
+	clean, ok, err := originalUnder(h.MediaRoot, asset.Path, asset.File)
+	if err == nil && ok {
+		_, err = statOriginal(r.Context(), clean, asset.File, &ok)
 	}
 	if err != nil {
 		h.unreadableOriginal(w, r, itemID, err, fromPackage)
+		return
+	}
+	if !ok {
+		h.outsideRoots(w, r, itemID, asset.Path, rootsOf(asset.File, h.MediaRoot), fromPackage)
 		return
 	}
 	if h.Live.On() {
@@ -740,7 +809,7 @@ func (h *Handler) unreadableOriginal(w http.ResponseWriter, r *http.Request, ite
 			serve(src)
 			return
 		}
-		if away != nil {
+		if away != nil && !unread(away) {
 			err = away
 		}
 		sourceError(w, fmt.Errorf("%w: %w", errStorageRead, err))
@@ -758,10 +827,10 @@ func (h *Handler) unreadableOriginal(w http.ResponseWriter, r *http.Request, ite
 // (outsideWarnings); with no package to play, with the error that names
 // MEDIA_ROOT - the original is not retired, so errNotPlayable would not be
 // true of it.
-func (h *Handler) outsideRoots(w http.ResponseWriter, r *http.Request, itemID, path string, serve func(*source)) {
+func (h *Handler) outsideRoots(w http.ResponseWriter, r *http.Request, itemID, path, roots string, serve func(*source)) {
 	src, _, away := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
 	if src != nil {
-		outsideWarnings.outside(itemID, path, h.MediaRoot)
+		outsideWarnings.outside(itemID, path, roots)
 		serve(src)
 		return
 	}
@@ -849,7 +918,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	fromPackage := func(src *source) {
 		planner.writePackageSourceInfo(w, r, src, infoCaps, area, original)
 	}
-	path, err := h.Catalog.PrimaryAssetPath(r.Context(), itemID, bearerFrom(r))
+	asset, err := h.Catalog.PrimaryAsset(r.Context(), itemID, bearerFrom(r))
 	if err != nil {
 		if errors.Is(err, catalog.ErrNotFound) {
 			if h.noOriginal(w, r, itemID, fromPackage) {
@@ -861,16 +930,17 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "db: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	clean, ok, err := underMediaRoot(h.MediaRoot, path)
-	if err == nil {
-		if !ok {
-			h.outsideRoots(w, r, itemID, path, fromPackage)
-			return
-		}
-		_, err = statSource(clean)
+	path := asset.Path
+	clean, ok, err := originalUnder(h.MediaRoot, path, asset.File)
+	if err == nil && ok {
+		_, err = statOriginal(r.Context(), clean, asset.File, &ok)
 	}
 	if err != nil {
 		h.unreadableOriginal(w, r, itemID, err, fromPackage)
+		return
+	}
+	if !ok {
+		h.outsideRoots(w, r, itemID, path, rootsOf(asset.File, h.MediaRoot), fromPackage)
 		return
 	}
 	probe, err := RunFFprobe(r.Context(), h.FFprobeBin, clean)

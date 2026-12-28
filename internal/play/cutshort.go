@@ -80,6 +80,8 @@ func sourceError(w http.ResponseWriter, err error) {
 		storageAway(w)
 	case errors.Is(err, errStorageRead):
 		http.Error(w, "source read failed", http.StatusBadGateway)
+	case unread(err):
+		http.Error(w, "read failed", http.StatusInternalServerError)
 	case errors.Is(err, errNotPlayable):
 		http.Error(w, errNotPlayable.Error(), http.StatusNotFound)
 	case errors.Is(err, errExtraNotFound):

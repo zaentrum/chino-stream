@@ -99,9 +99,9 @@ func (h *HLSHandler) extraPackage(ctx context.Context, itemID, extraID string, f
 	if x.ItemID == "" || x.ItemID != itemID {
 		return nil, nil
 	}
-	ref := catalog.PackageRef{Dir: x.Dir, Record: x.Record}
+	ref := catalog.PackageRef{Dir: x.Dir, File: x.File, Record: x.Record}
 	if ok, err := h.Packages.ready(ctx, ref, true); !ok {
-		return nil, err
+		return nil, unreadOf(itemID+" extra "+extraID, err)
 	}
 	return pkgDirOf(ref), nil
 }
@@ -145,6 +145,9 @@ func (h *HLSHandler) extraRetry(r *http.Request, p *pkgDir, rel ...string) (stri
 	return p.path(rel...), func() (string, error) {
 		h.Packages.forgetComplete(p.dir)
 		again, err := h.extraPackage(r.Context(), chi.URLParam(r, "itemId"), chi.URLParam(r, "extraId"), true)
+		if unread(err) {
+			return "", err
+		}
 		if err != nil || again == nil || again.dir == p.dir {
 			return "", unheard(err)
 		}

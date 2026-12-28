@@ -58,6 +58,9 @@ func (h *HLSHandler) packagedFile(r *http.Request, rel ...string) (path string, 
 	return p.path(rel...), func() (string, error) {
 		h.Packages.forgetComplete(p.dir)
 		again, _, err := h.Packages.itemPackageAgain(r.Context(), itemID, pin, false)
+		if unread(err) {
+			return "", err
+		}
 		if err != nil || again == nil || again.dir == p.dir {
 			return "", unheard(err)
 		}
@@ -79,6 +82,10 @@ func packagedError(w http.ResponseWriter, err error) {
 	}
 	log.Printf("resolve: %v", err)
 	if answeredAway(w, err) {
+		return
+	}
+	if unread(err) {
+		http.Error(w, "read failed", http.StatusInternalServerError)
 		return
 	}
 	http.Error(w, "catalog unavailable", http.StatusBadGateway)

@@ -80,6 +80,9 @@ type Resolver struct {
 	// the folder is removed, which a missing file notices).
 	complete sync.Map // map[string]struct{}
 
+	// looked holds when each named package folder was looked at (named.go).
+	looked sync.Map // map[string]time.Time
+
 	ids packagedIDs
 
 	lookups sync.WaitGroup // those under way (tests wait for them)
@@ -299,7 +302,7 @@ func (r *Resolver) itemPackage(ctx context.Context, itemID, pin string, gate boo
 		return nil, a, err
 	}
 	if p, err := r.choose(ctx, a, pin, gate); p != nil || err != nil || !hasPackage(a) {
-		return p, a, err
+		return p, a, unreadOf(itemID, err)
 	}
 	// The answer names a package none of whose folders may be served: one
 	// may have been removed since it was answered. Ask once more (at most
@@ -308,7 +311,7 @@ func (r *Resolver) itemPackage(ctx context.Context, itemID, pin string, gate boo
 		a = again
 	}
 	p, err := r.choose(ctx, a, pin, gate)
-	return p, a, err
+	return p, a, unreadOf(itemID, err)
 }
 
 // itemPackageAgain is itemPackage once more after a file was missing from
@@ -320,38 +323,44 @@ func (r *Resolver) itemPackageAgain(ctx context.Context, itemID, pin string, gat
 		return nil, a, err
 	}
 	p, err := r.choose(ctx, a, pin, gate)
-	return p, a, err
+	return p, a, unreadOf(itemID, err)
 }
 
 // choose picks the package to serve of answer a (see itemPackage). err is set
 // where a folder it asks was not heard (unheard): no other version is served
-// for that one then.
+// for that one then. A folder that could not be read (unreadFolder) is passed
+// over for another version; with none to serve it is the error.
 func (r *Resolver) choose(ctx context.Context, a catalog.Playback, pin string, gate bool) (*pkgDir, error) {
+	var refs []catalog.PackageRef // in the order they are served in
 	if pin != "" {
-		refs := a.Previous
+		all := a.Previous
 		if a.Package != nil {
-			refs = append([]catalog.PackageRef{*a.Package}, refs...)
+			all = append([]catalog.PackageRef{*a.Package}, all...)
 		}
-		for _, ref := range refs {
-			if ref.VersionID != pin {
-				continue
-			}
-			if ok, err := r.ready(ctx, ref, gate); ok || err != nil {
-				return servedFrom(ref, err)
+		for _, ref := range all {
+			if ref.VersionID == pin {
+				refs = append(refs, ref)
 			}
 		}
 	}
 	if a.Package != nil {
-		if ok, err := r.ready(ctx, *a.Package, gate); ok || err != nil {
-			return servedFrom(*a.Package, err)
-		}
+		refs = append(refs, *a.Package)
 	}
 	if len(a.Previous) > 0 {
-		if ok, err := r.ready(ctx, a.Previous[0], gate); ok || err != nil {
-			return servedFrom(a.Previous[0], err)
+		refs = append(refs, a.Previous[0])
+	}
+	var failed error
+	for _, ref := range refs {
+		ok, err := r.ready(ctx, ref, gate)
+		if unread(err) {
+			failed = err
+			continue
+		}
+		if ok || err != nil {
+			return servedFrom(ref, err)
 		}
 	}
-	return nil, nil
+	return nil, failed
 }
 
 // servedFrom is choose's answer for the folder ref that ready answered: the
@@ -372,13 +381,28 @@ func hasPackage(a catalog.Playback) bool {
 // ready reports whether the package ref may be served: a library version
 // once its .complete marker is visible (remembered, the folder never
 // changes); a package from before the library when gate is off, else while
-// its .complete is there. err is set where that was not heard (unheard).
+// its .complete is there. err is set where that was not heard (unheard). A
+// folder that came by its name is looked at as well (named.go): one that leads
+// out of the roots is not served, one whose volume is not there is not heard,
+// and an error of the system is an unreadFolder.
 func (r *Resolver) ready(ctx context.Context, ref catalog.PackageRef, gate bool) (bool, error) {
+	if ref.File.Fault != nil {
+		return false, faulted(ref.File)
+	}
 	if ref.Dir == "" {
 		return false, nil
 	}
 	p := pkgDirOf(ref)
+	named := ref.File.Named()
+	if named {
+		ensureRoot(ref.File.Name)
+	}
 	if !p.library() && !gate {
+		if named {
+			if err := r.namedFolder(ctx, ref.File.Name, p.dir); err != nil {
+				return false, notServed(ref.File.Name, err)
+			}
+		}
 		return true, nil
 	}
 	if p.library() {
@@ -390,11 +414,28 @@ func (r *Resolver) ready(ctx context.Context, ref catalog.PackageRef, gate bool)
 		defer ahead(aheadRecord(p)...)()
 	}
 	st, err := storage.Stat(ctx, filepath.Join(p.dir, ".complete"))
+	if named && err != nil && notThere(err) {
+		// A volume that is not there says nothing of the folder.
+		if why := lookAt(ctx, ref.File.Name, p.dir, packageRoots()); why != nil {
+			return false, notServed(ref.File.Name, why)
+		}
+	}
 	if unheard(err) != nil {
+		if named {
+			return false, awayOf(ref.File.Name, err)
+		}
 		return false, err
+	}
+	if named && err != nil {
+		return false, notServed(ref.File.Name, err)
 	}
 	if err != nil || st.IsDir() {
 		return false, nil
+	}
+	if named {
+		if err := r.namedFolder(ctx, ref.File.Name, p.dir); err != nil {
+			return false, notServed(ref.File.Name, err)
+		}
 	}
 	if p.library() {
 		r.complete.Store(p.dir, struct{}{})
@@ -407,6 +448,7 @@ func (r *Resolver) ready(ctx context.Context, ref catalog.PackageRef, gate bool)
 func (r *Resolver) forgetComplete(dir string) {
 	if r != nil {
 		r.complete.Delete(dir)
+		r.looked.Delete(dir)
 	}
 }
 

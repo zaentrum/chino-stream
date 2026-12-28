@@ -264,13 +264,13 @@ const probeCacheTTL = 5 * time.Minute
 // a package that cannot be read and there is no original. An original outside
 // MediaRoot is never opened, and with no package to play its error says so.
 func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin string) (*source, error) {
-	path, err := h.Catalog.PrimaryAssetPath(ctx, itemID, bearer)
-	outside := false
+	asset, err := h.Catalog.PrimaryAsset(ctx, itemID, bearer)
+	path, outside := asset.Path, false
 	if err == nil {
-		clean, ok, statErr := underMediaRoot(h.MediaRoot, path)
+		clean, ok, statErr := originalUnder(h.MediaRoot, path, asset.File)
 		var st os.FileInfo
 		if statErr == nil {
-			st, statErr = statSource(clean)
+			st, statErr = statOriginal(ctx, clean, asset.File, &ok)
 		}
 		switch {
 		case unheard(statErr) != nil:
@@ -286,7 +286,7 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 			// and it said neither which path nor which root.
 			outside, err = true, fmt.Errorf(
 				"asset path %q is %w %q — chino-stream cannot open it",
-				clean, errOutsideRoots, filepath.Clean(h.MediaRoot))
+				clean, errOutsideRoots, filepath.Clean(rootsOf(asset.File, h.MediaRoot)))
 		case statErr != nil:
 			err = statErr
 		default:
@@ -308,10 +308,10 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 	switch {
 	case src != nil:
 		if outside {
-			outsideWarnings.outside(itemID, path, h.MediaRoot)
+			outsideWarnings.outside(itemID, path, rootsOf(asset.File, h.MediaRoot))
 		}
 		return src, nil
-	case away != nil:
+	case away != nil && !(unread(away) && errors.Is(err, errStorageRead)):
 		return nil, away
 	case notPlayable && !outside && !errors.Is(err, errStorageRead):
 		return nil, errNotPlayable

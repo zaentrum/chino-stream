@@ -77,10 +77,11 @@ var errNotPlayable = errors.New("not playable: the original was retired and its 
 // the version pin selects as for its renditions; nil when there is none.
 // notPlayable when katalog-api names a package none of whose folders can be
 // read (missing, not complete, its record broken). away is set when it was
-// not heard (unheard): then neither is known.
+// not heard (unheard), or when a named folder could not be read
+// (unreadFolder): then neither is known.
 func packageSource(ctx context.Context, packages *Resolver, itemID, pin string) (src *source, notPlayable bool, away error) {
 	p, mf, a, err := packages.itemPackageManifest(ctx, itemID, pin)
-	if unheard(err) != nil {
+	if unheard(err) != nil || unread(err) {
 		return nil, false, err
 	}
 	if p != nil && mf != nil && len(mf.Renditions.Video) > 0 {
