@@ -13,12 +13,18 @@ import (
 	"github.com/zaentrum/chino-stream/internal/auth"
 	"github.com/zaentrum/chino-stream/internal/catalog"
 	"github.com/zaentrum/chino-stream/internal/metrics"
+	"github.com/zaentrum/chino-stream/internal/names"
 	"github.com/zaentrum/chino-stream/internal/play"
 )
 
 type Deps struct {
-	Catalog         *catalog.Client
-	MediaRoot       string
+	Catalog   *catalog.Client
+	MediaRoot string
+	// SetMediaRoot is MEDIA_ROOT as it was set, "" when it was not, and
+	// Volumes the mount table (MEDIA_VOLUMES; zero: the default table): what
+	// a file named by its name is held to and made a path by (play/named.go).
+	SetMediaRoot    string
+	Volumes         names.Table
 	OIDCIssuer      string
 	OIDCAudience    string
 	AuthEnabled     bool
@@ -94,6 +100,17 @@ func NewRouter(d Deps) (http.Handler, error) {
 	// With several media roots a read of one has a limit, counted for each root
 	// by itself (play/away.go).
 	play.NameRoots(d.MediaRoot)
+
+	// A file the catalog names by its name is a path here by the mount table
+	// (play/named.go).
+	table := d.Volumes
+	if len(table.Places()) == 0 {
+		table = names.DefaultTable()
+	}
+	play.NameVolumes(table, d.SetMediaRoot, d.MediaRoot)
+	if d.Catalog != nil {
+		d.Catalog.SetVolumes(table)
+	}
 
 	// One resolver for both handlers: where an item's or an extra's package
 	// is, as katalog-api answers it (cached, play/resolve.go).

@@ -16,6 +16,7 @@ import (
 
 	"github.com/zaentrum/chino-stream/internal/catalog"
 	streamhttp "github.com/zaentrum/chino-stream/internal/http"
+	"github.com/zaentrum/chino-stream/internal/names"
 	"github.com/zaentrum/chino-stream/internal/play"
 )
 
@@ -33,6 +34,8 @@ func main() {
 	handler, err := streamhttp.NewRouter(streamhttp.Deps{
 		Catalog:          cat,
 		MediaRoot:        cfg.MediaRoot,
+		SetMediaRoot:     os.Getenv("MEDIA_ROOT"),
+		Volumes:          cfg.Volumes,
 		OIDCIssuer:       cfg.OIDCIssuer,
 		OIDCAudience:     cfg.OIDCAudience,
 		AuthEnabled:      cfg.AuthEnabled,
@@ -107,6 +110,9 @@ type Config struct {
 	LiveWorkerURL   string
 	LiveWorkerToken string
 	LiveWorkerMode  play.LiveWorkerMode
+	// Volumes is the mount table (MEDIA_VOLUMES): where each volume of a
+	// file's name is mounted here; without it, the default table.
+	Volumes names.Table
 }
 
 func loadConfig() Config {
@@ -137,6 +143,10 @@ func loadConfig() Config {
 		log.Printf("ERROR: %v — the live worker stays off", err)
 	}
 	c.LiveWorkerMode = mode
+	if c.Volumes, err = names.FromEnv(os.LookupEnv); err != nil {
+		// Started with a table it cannot hold, it would read the wrong files.
+		log.Fatalf("config: %v", err)
+	}
 	return c
 }
 
