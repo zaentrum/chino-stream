@@ -23,6 +23,7 @@ import (
 	"github.com/zaentrum/chino-stream/internal/catalog"
 	"github.com/zaentrum/chino-stream/internal/metrics"
 	"github.com/zaentrum/chino-stream/internal/pkgmanifest"
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // HLS-on-demand handler. Replaces the previous progressive-MP4 /play
@@ -250,8 +251,11 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 	path, err := h.Catalog.PrimaryAssetPath(ctx, itemID, bearer)
 	outside := false
 	if err == nil {
-		clean, ok := underMediaRoot(h.MediaRoot, path)
-		st, statErr := statSource(clean)
+		clean, ok, statErr := underMediaRoot(h.MediaRoot, path)
+		var st os.FileInfo
+		if statErr == nil {
+			st, statErr = statSource(clean)
+		}
 		switch {
 		case storageError(statErr):
 			// Neither a missing file nor one outside the root (a link that
@@ -282,13 +286,15 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 		}
 	}
 	// No original to read: the package.
-	src, notPlayable := packageSource(ctx, h.Packages, itemID, pin)
+	src, notPlayable, away := packageSource(ctx, h.Packages, itemID, pin)
 	switch {
 	case src != nil:
 		if outside {
 			outsideWarnings.outside(itemID, path, h.MediaRoot)
 		}
 		return src, nil
+	case away != nil:
+		return nil, away
 	case notPlayable && !outside && !errors.Is(err, errStorageRead):
 		return nil, errNotPlayable
 	}
@@ -327,6 +333,9 @@ func (h *HLSHandler) extraSource(ctx context.Context, itemID, extraID string) (*
 		return nil, errExtraNotFound
 	}
 	mf, err := readPkgManifest(p)
+	if errors.Is(err, storage.ErrAway) {
+		return nil, err
+	}
 	if err != nil || len(mf.Renditions.Video) == 0 {
 		return nil, errExtraNotFound
 	}
@@ -1608,17 +1617,39 @@ func init() {
 // Routes warm goroutines (ctx marked via withWarmContext) to the
 // smaller warmFFmpegSlots pool so real-request transcodes never wait
 // behind best-effort warms.
-func acquireFFmpegSlot(ctx context.Context) (release func(), err error) {
-	pool := ffmpegSlots
+//
+// With several media roots the runs that read one of them (input) take all of
+// a pool but one, so that a root that hangs does not fill it (storage.Share).
+func acquireFFmpegSlot(ctx context.Context, input string) (release func(), err error) {
+	pool, name := ffmpegSlots, "ffmpeg"
 	if isWarmContext(ctx) {
-		pool = warmFFmpegSlots
+		pool, name = warmFFmpegSlots, "warm ffmpeg"
+	}
+	unshare, err := storage.Share(ctx, name, cap(pool), input)
+	if err != nil {
+		return func() {}, err
 	}
 	select {
 	case pool <- struct{}{}:
-		return func() { <-pool }, nil
+		return func() { <-pool; unshare() }, nil
 	case <-ctx.Done():
+		unshare()
 		return func() {}, ctx.Err()
 	}
+}
+
+// inputOf is the file ffmpeg's arguments name as its input (-i), of a concat:
+// list the first one; "" for none.
+func inputOf(args []string) string {
+	i := slices.Index(args, "-i")
+	if i < 0 || i+1 == len(args) || strings.HasPrefix(args[i+1], "pipe:") {
+		return ""
+	}
+	if list, ok := strings.CutPrefix(args[i+1], "concat:"); ok {
+		first, _, _ := strings.Cut(list, "|")
+		return first
+	}
+	return args[i+1]
 }
 
 // runFFmpeg executes ffmpeg with the given args, logging its stderr as
@@ -1639,7 +1670,8 @@ func (h *HLSHandler) runFFmpeg(ctx context.Context, args []string, label string)
 // runFFmpegHeard is runFFmpeg with said watching the run's messages, for a
 // caller that asks it while the run goes on.
 func (h *HLSHandler) runFFmpegHeard(ctx context.Context, args []string, label string, said *toolMessages) (string, error) {
-	release, err := acquireFFmpegSlot(ctx)
+	input := inputOf(args)
+	release, err := acquireFFmpegSlot(ctx, input)
 	if err != nil {
 		return "", fmt.Errorf("ffmpeg slot wait: %w", err)
 	}
@@ -1651,7 +1683,8 @@ func (h *HLSHandler) runFFmpegHeard(ctx context.Context, args []string, label st
 	// while the reader may still be draining — losing the last lines,
 	// which are the ones that matter).
 	cmd.Stderr = io.MultiWriter(said, stderrLog(label), tail)
-	if err := cmd.Run(); err != nil {
+	// A run whose input's root stops answering is ended (storage.Watch).
+	if err := storage.Run(ctx, cmd, input); err != nil {
 		// A run the storage failed a read of is that failure, however it
 		// ended (cutshort.go).
 		if serr := said.err(); serr != nil {

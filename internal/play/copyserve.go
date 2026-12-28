@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/zaentrum/chino-stream/internal/metrics"
+	"github.com/zaentrum/chino-stream/internal/storage"
 	"github.com/zaentrum/chino-stream/internal/streamcopy"
 )
 
@@ -185,7 +185,7 @@ const (
 // cache's sweep leaves alone: put back in the item's cache then), else
 // failed, for a while or until the file changes.
 func (h *HLSHandler) passPlanState(src *source) int {
-	st, err := os.Stat(src.file)
+	st, err := statMedia(src.file)
 	if err != nil {
 		return planNone
 	}
@@ -220,7 +220,7 @@ const passPlanRetry = time.Hour
 // queuePassPlan has the muxed stream copy's plan of src made in the
 // background, and kept with the persisted indexes.
 func (h *HLSHandler) queuePassPlan(src *source) {
-	st, err := os.Stat(src.file)
+	st, err := statMedia(src.file)
 	if err != nil {
 		return
 	}
@@ -232,6 +232,10 @@ func (h *HLSHandler) queuePassPlan(src *source) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 		plan, err := h.loadOrBuildPlanAt(ctx, &of, copyScanRate)
+		if errors.Is(err, storage.ErrAway) {
+			log.Printf("stream copy plan of %s: %v — a later session asks anew", of.label(), err)
+			return
+		}
 		if err != nil {
 			log.Printf("stream copy plan of %s: %v — the encode path for %v", of.label(), err, passPlanRetry)
 			h.passPlanFails.Store(file+"|"+copyStamp(st), time.Now().Add(passPlanRetry))
@@ -249,7 +253,7 @@ func (h *HLSHandler) queuePassPlan(src *source) {
 // passPlanFailed notes that the muxed stream copy's plan of the job's file
 // could not be made (the build panicked): kept until the file changes.
 func (h *HLSHandler) passPlanFailed(j copyScanJob, err error) {
-	if st, serr := os.Stat(j.path); serr == nil && st.Size() == j.size && st.ModTime().Equal(j.mtime) {
+	if st, serr := statMedia(j.path); serr == nil && st.Size() == j.size && st.ModTime().Equal(j.mtime) {
 		h.passPlanFails.Store(j.path+"|"+copyStamp(st), time.Now().Add(passPlanRetry))
 		writePersistedPlan(j.dir, j.path, st, nil, err.Error())
 	}
@@ -465,6 +469,9 @@ func (h *HLSHandler) copyRequest(w http.ResponseWriter, r *http.Request) (*sourc
 	ix, state, why := h.streamIndex(r.Context(), src)
 	c := r.URL.Query().Get(copyParam)
 	switch {
+	case why == storage.ErrAway.Error():
+		storageAway(w)
+		return nil, nil, false
 	case ix == nil || state != indexReady && c == "":
 		http.Error(w, "no stream copy of this file: "+why, http.StatusNotFound)
 		return nil, nil, false
@@ -709,6 +716,9 @@ func (h *HLSHandler) serveCopySegment(w http.ResponseWriter, r *http.Request, sr
 		switch {
 		case errors.Is(err, errOriginalChanged):
 			http.Error(w, "the file changed since the session began", http.StatusNotFound)
+		case errors.Is(err, storage.ErrAway):
+			// No try of the segment's: nothing is known of the file.
+			storageAway(w)
 		case permanentCopyError(err):
 			// The file's: the player steps down, and the title's new sessions
 			// take the encode path; the segment is not made again.
@@ -851,24 +861,19 @@ func (h *HLSHandler) ensureCopySegment(ctx context.Context, src *source, ix *str
 	if m != nil {
 		return m.wait(ctx)
 	}
-	slots := copySlots
-	if background {
-		slots = copyPrefetchSlots
-	}
-	select {
-	case slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	release, err := acquireCopySlot(ctx, src.file, background)
+	if err != nil {
+		return nil, err
 	}
 	h.copyMu.Lock()
 	if m := h.copyMakes[key]; m != nil { // made meanwhile, or being made
 		h.copyMu.Unlock()
-		<-slots
+		release()
 		return m.wait(ctx)
 	}
 	if s := h.copyCache.get(key); s != nil {
 		h.copyMu.Unlock()
-		<-slots
+		release()
 		return s, nil
 	}
 	if h.copyMakes == nil {
@@ -884,7 +889,7 @@ func (h *HLSHandler) ensureCopySegment(ctx context.Context, src *source, ix *str
 		if r := recover(); r != nil {
 			m.seg, m.err = nil, recoveredCopy(fmt.Sprintf("segment %d of %s", n, src.label()), r)
 		}
-		<-slots
+		release()
 		h.copyMu.Lock()
 		delete(h.copyMakes, key)
 		h.copyMu.Unlock()
@@ -893,6 +898,27 @@ func (h *HLSHandler) ensureCopySegment(ctx context.Context, src *source, ix *str
 	}()
 	m.seg, m.err = h.makeCopySegment(src, ix, n, key)
 	return m.seg, m.err
+}
+
+// acquireCopySlot waits for one of the slots copy segments of the original at
+// path are made in; of several media roots one takes all of them but one, as
+// with ffmpeg's (acquireFFmpegSlot).
+func acquireCopySlot(ctx context.Context, path string, background bool) (release func(), err error) {
+	slots, name := copySlots, "copy"
+	if background {
+		slots, name = copyPrefetchSlots, "copy prefetch"
+	}
+	unshare, err := storage.Share(ctx, name, cap(slots), path)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case slots <- struct{}{}:
+		return func() { <-slots; unshare() }, nil
+	case <-ctx.Done():
+		unshare()
+		return nil, ctx.Err()
+	}
 }
 
 // makeCopySegment makes segment n of the copy of src (key) and keeps it in
@@ -940,7 +966,7 @@ func produceCopy(path string, ix *streamcopy.Index, n int, tracks []int) (out *s
 	if produceHook != nil {
 		produceHook(n)
 	}
-	f, err := os.Open(path)
+	f, err := openMedia(path)
 	if err != nil {
 		return nil, err
 	}
@@ -952,7 +978,11 @@ func produceCopy(path string, ix *streamcopy.Index, n int, tracks []int) (out *s
 	if st.Size() != ix.Size || st.ModTime().UnixNano() != ix.ModTime {
 		return nil, errOriginalChanged
 	}
-	return ix.Produce(f, n, tracks)
+	out, err = ix.Produce(f, n, tracks)
+	if away := f.Err(); away != nil {
+		return nil, away
+	}
+	return out, err
 }
 
 // prefetchCopy has segment n of the copy of src made in the background,

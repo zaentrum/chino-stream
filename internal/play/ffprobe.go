@@ -4,6 +4,7 @@
 package play
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // Caps describes what the requesting client can decode. The server
@@ -392,10 +395,12 @@ func RunFFprobe(ctx context.Context, ffprobeBin, path string) (Probe, error) {
 		"-show_streams",
 		path,
 	)
+	var stdout bytes.Buffer
 	var stderr strings.Builder
 	said := &toolMessages{}
-	cmd.Stderr = io.MultiWriter(said, &stderr)
-	out, err := cmd.Output()
+	cmd.Stdout, cmd.Stderr = &stdout, io.MultiWriter(said, &stderr)
+	err := storage.Run(ctx, cmd, path)
+	out := stdout.Bytes()
 	if err != nil {
 		// A storage that failed the read is a passing failure, whatever
 		// else ffprobe made of it (cutshort.go).

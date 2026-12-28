@@ -8,6 +8,7 @@ import (
 
 	"github.com/zaentrum/chino-stream/internal/auth"
 	"github.com/zaentrum/chino-stream/internal/pkgmanifest"
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // A request held to a highest quality (auth.MaxHeight) is served no picture
@@ -157,16 +158,19 @@ func withoutTaller(body string, caps Caps) string {
 // video rendition over the limit of caps (overLimit). A rendition is video by
 // the record or the master naming it so, or by its id, vN: one neither names
 // has no size. Audio and subtitles never are over a limit.
-func tallRendition(p *pkgDir, rend string, caps Caps) bool {
+func tallRendition(p *pkgDir, rend string, caps Caps) (bool, error) {
 	if caps.Limit <= 0 {
-		return false
+		return false, nil
 	}
 	mf, err := readPkgManifest(p)
+	if errors.Is(err, storage.ErrAway) {
+		return false, err // not known: neither over the limit nor within it
+	}
 	if err != nil {
 		mf = nil
 	}
 	over, video := caps.of(p, mf).over[rend]
-	return over || !video && strings.HasPrefix(rend, "v")
+	return over || !video && strings.HasPrefix(rend, "v"), nil
 }
 
 // encodesWithin reports whether the transcode of src is within the limit r is
@@ -184,9 +188,13 @@ func encodesWithin(w http.ResponseWriter, r *http.Request, src *source) bool {
 var errTaller = errors.New("above the highest quality")
 
 // tallFile reports whether rel of the package p (hls/<rendition>/<file>) is
-// a file of a rendition over the limit of caps.
-func tallFile(p *pkgDir, caps Caps, rel []string) bool {
-	return len(rel) == 3 && rel[0] == "hls" && tallRendition(p, rel[1], caps)
+// a file of a rendition over the limit of caps; err is storage.ErrAway where
+// the record that says so cannot be read.
+func tallFile(p *pkgDir, caps Caps, rel []string) (bool, error) {
+	if len(rel) != 3 || rel[0] != "hls" {
+		return false, nil
+	}
+	return tallRendition(p, rel[1], caps)
 }
 
 // firstWithin is the first video rendition of mf within the limit of caps,

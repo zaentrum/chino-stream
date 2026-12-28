@@ -15,6 +15,7 @@ import (
 	"github.com/zaentrum/live-worker/client"
 
 	"github.com/zaentrum/chino-stream/internal/metrics"
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // The live worker (ADR-0013, "live rungs beside the package, as a supervised
@@ -300,8 +301,17 @@ func liveStatus(err error) (status int, retry time.Duration) {
 	return http.StatusBadGateway, 0
 }
 
+// workerAway says whether err is the worker's answer for a file whose media
+// root does not answer it: the request is refused as one the server cannot
+// read the file for (storageAway). Its class is that reason.
+func workerAway(err error) bool { return client.ClassOf(err) == storage.ErrAway.Error() }
+
 // liveError answers a request whose live encode failed (liveStatus).
 func liveError(w http.ResponseWriter, err error, what string) {
+	if workerAway(err) {
+		storageAway(w)
+		return
+	}
 	status, retry := liveStatus(err)
 	switch status {
 	case http.StatusNotFound:

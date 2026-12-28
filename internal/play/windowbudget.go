@@ -218,5 +218,8 @@ func windowError(w http.ResponseWriter, err error, what string) {
 		http.Error(w, what+" unavailable", http.StatusNotFound)
 		return
 	}
+	if answeredAway(w, err) {
+		return
+	}
 	http.Error(w, what+" failed", http.StatusBadGateway)
 }

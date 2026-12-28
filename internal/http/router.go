@@ -91,6 +91,10 @@ func NewRouter(d Deps) (http.Handler, error) {
 		log.Printf("on-the-fly audio: AAC-LC via %s", aacEncoder)
 	}
 
+	// Reads of the media roots have a limit, counted for each root by itself
+	// (play/away.go).
+	play.NameRoots(d.MediaRoot)
+
 	// One resolver for both handlers: where an item's or an extra's package
 	// is, as katalog-api answers it (cached, play/resolve.go).
 	packages := play.NewResolver(d.Catalog)

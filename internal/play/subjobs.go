@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // Subtitle documents are made apart from the requests that ask for them.
@@ -58,6 +60,7 @@ type SubtitleJobs struct {
 	queue   []*subtitleJob          // those waiting for their turn, first come first
 	reading map[string]bool         // the originals a job reads now
 	running int
+	ofRoot  map[string]int // how many of them read each media root
 }
 
 // subtitleJob is one document being made.
@@ -84,7 +87,7 @@ type subtitleWork struct {
 func NewSubtitleJobs() *SubtitleJobs {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &SubtitleJobs{wait: subtitleWait, ctx: ctx, cancel: cancel,
-		jobs: map[string]*subtitleJob{}, pending: map[string]int{}, reading: map[string]bool{}}
+		jobs: map[string]*subtitleJob{}, pending: map[string]int{}, reading: map[string]bool{}, ofRoot: map[string]int{}}
 }
 
 // Close ends every job, waiting a while for them, and starts no more: a request
@@ -160,12 +163,16 @@ func (s *SubtitleJobs) job(w subtitleWork) *subtitleJob {
 
 // next gives waiting jobs their turns, in the order they came: one job at a
 // time reads an original, and no more jobs run than the one taking its turn
-// allows. A job whose original is being read waits without holding up those
-// behind it; one that has to wait for a place does. The caller holds s.mu.
+// allows. With several media roots those of one root take all of those places
+// but one, so that a root that hangs does not take them all. A job whose
+// original is being read, or whose root has its share, waits without holding
+// up those behind it; one that has to wait for a place does. The caller holds
+// s.mu.
 func (s *SubtitleJobs) next() {
 	waiting := s.queue[:0]
 	for i, j := range s.queue {
-		if s.reading[j.work.source] {
+		root, several := storage.Root(j.work.source)
+		if s.reading[j.work.source] || several && s.ofRoot[root] >= max(1, j.work.atOnce-1) {
 			waiting = append(waiting, j)
 			continue
 		}
@@ -175,6 +182,7 @@ func (s *SubtitleJobs) next() {
 		}
 		s.reading[j.work.source] = true
 		s.running++
+		s.ofRoot[root]++
 		close(j.turn)
 	}
 	clear(s.queue[len(waiting):])
@@ -217,6 +225,8 @@ func (s *SubtitleJobs) run(j *subtitleJob) {
 	if !shut {
 		delete(s.reading, w.source)
 		s.running--
+		root, _ := storage.Root(w.source)
+		s.ofRoot[root]--
 		s.next()
 	}
 	s.mu.Unlock()

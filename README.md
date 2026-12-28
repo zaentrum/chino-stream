@@ -22,6 +22,7 @@ internal/auth/                  # OIDC bearer verification + stream pass checks 
 internal/catalog/client.go      # thin HTTP client to the catalog API
 internal/mkv/                   # Matroska: header, tracks, Cues and blocks by byte range
 internal/streamcopy/            # an original's tracks copied into CMAF: its index, its segments
+internal/storage/               # reads of the media roots, each with a limit
 internal/play/                  # playback core
   resolve.go                    #   where an item's or an extra's package is (katalog-api, cached)
   packaged.go                   #   pre-packaged CMAF byte-range serving
@@ -297,6 +298,31 @@ A window of the on-the-fly pipeline is ten 6 s segments encoded by one
 ffmpeg run; each segment is served as soon as it is finished, so the first
 segment of a window comes within about a second — not when the window is
 done. A window nobody asks for any more for 20 s is given up.
+
+## A storage that is away
+
+A media root can be a volume on a server of its own, and while that server is
+away a read of it waits without an error. Every read of a file under the
+media roots therefore has a limit of 10 seconds (`internal/storage`), and a
+request that needs such a file is answered **503** `storage-away`: the title
+cannot be played now, and nothing is said about the file.
+
+- At most 16 calls of one root run at once, so at most 16 are ever left
+  waiting; while calls of the root still come back, the next one waits its
+  turn. A root with 16 calls over the limit is refused at once.
+- With several roots, one root takes all places but one of the pools of
+  ffmpeg runs, copy segments and subtitle jobs, so the titles of another root
+  are served while one hangs.
+- The limit is one call's. A file is read in calls of at most 1 MiB, so a
+  read that is slow and goes on is never given up; that asks the storage for
+  about 100 KB/s. A single open or stat that takes longer than 10 s is a 503.
+- ffmpeg and ffprobe read their input themselves. While one runs, the server
+  opens the input again every few seconds, and kills the run only when an open
+  is not answered within the limit. How long a run takes is not judged.
+- The health checks ask no storage.
+
+The live worker answers the same for its roots, and chino-stream passes that
+on.
 
 ## What an original plays as
 

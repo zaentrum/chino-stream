@@ -115,7 +115,7 @@ func TestAPathWhoseLinksCannotBeFollowedIsRefused(t *testing.T) {
 		refused["a folder that may not be read"] = at("vol/arch/shut/film.mkv")
 	}
 	for name, path := range refused {
-		if file, ok := underMediaRoot(roots, path); ok {
+		if file, ok, _ := underMediaRoot(roots, path); ok {
 			t.Errorf("%s: opened %q", name, file)
 		}
 	}
@@ -126,7 +126,7 @@ func TestAPathWhoseLinksCannotBeFollowedIsRefused(t *testing.T) {
 	freshWarnings(t, &now)
 	logged := captureLog(t)
 	for _, path := range []string{at("vol/arch/gone.mkv"), at("vol/arch/other.mkv"), filepath.Join(at("vol/arch"), "no/folder.mkv")} {
-		if _, ok := underMediaRoot(roots, path); !ok {
+		if _, ok, _ := underMediaRoot(roots, path); !ok {
 			t.Errorf("%s: refused", path)
 		}
 		h := &HLSHandler{Catalog: fakeKatalog(t, path), Packages: l.packages, MediaRoot: roots}

@@ -6,6 +6,8 @@ import (
 	"io"
 	"os/exec"
 	"strconv"
+
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // Quality describes one rung of the adaptive ladder. The HLS fallback runs it
@@ -82,8 +84,13 @@ func PipeFFmpegTo(cmd *exec.Cmd, w io.Writer, label string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("ffmpeg start: %w", err)
 	}
+	// A run whose input's root stops answering is ended (storage.Watch).
+	stop := storage.Watch(context.Background(), cmd.Process, inputOf(cmd.Args))
 	_, copyErr := io.Copy(w, stdout)
 	waitErr := cmd.Wait()
+	if away := stop(); away != nil && waitErr != nil {
+		waitErr = away
+	}
 	if waitErr != nil {
 		return fmt.Errorf("ffmpeg wait: %w", waitErr)
 	}

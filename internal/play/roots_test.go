@@ -110,7 +110,7 @@ func TestLC4APathLiesInOneOfTheRootsOnceItsLinksAreFollowed(t *testing.T) {
 		{"one root: dots", at("vol/arch"), at("vol/arch") + "/../../outside/film.mkv", ""},
 		{"no root", "", at("outside/film.mkv"), at("outside/film.mkv")},
 	} {
-		file, ok := underMediaRoot(tc.roots, tc.path)
+		file, ok, _ := underMediaRoot(tc.roots, tc.path)
 		if ok != (tc.file != "") || ok && file != tc.file {
 			t.Errorf("%s: %q, %v; want %q", tc.name, file, ok, tc.file)
 		}

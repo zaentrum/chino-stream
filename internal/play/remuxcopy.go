@@ -157,7 +157,7 @@ var copyIndexes = struct {
 // original that cannot be indexed is remembered so, until it changes; one the
 // storage failed a read of is tried again).
 func loadCopyIndex(path string, durationMs, originNs int64) (*copyIndex, error) {
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil {
 		return nil, err
 	}
@@ -393,6 +393,9 @@ func readCopyTracks(path string, originNs int64) (*copyIndex, *mp4.MoovBox, erro
 		return nil, nil, err
 	}
 	mf, err := mp4.DecodeFile(f, mp4.WithDecodeMode(mp4.DecModeLazyMdat))
+	if away := gaveUp(f); away != nil {
+		return nil, nil, away
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("mp4 decode: %w", err)
 	}

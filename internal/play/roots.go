@@ -1,6 +1,7 @@
 package play
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"log"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // mediaRoots are the folders MEDIA_ROOT names, separated as the live worker's
@@ -39,10 +42,13 @@ func mediaRoots(value string) []string {
 //
 // One root is held to the path alone, cleaned: a link inside the library may
 // lead out of it. Of several, the links are followed (heldTo).
-func underMediaRoot(value, path string) (file string, ok bool) {
+//
+// err is storage.ErrAway where a root that did not answer leaves that open:
+// the path is then neither opened nor called outside the roots.
+func underMediaRoot(value, path string) (file string, ok bool, err error) {
 	clean := filepath.Clean(path)
 	if value == "" {
-		return clean, true
+		return clean, true, nil
 	}
 	roots := mediaRoots(value)
 	return heldTo(clean, roots, len(roots) > 1)
@@ -53,22 +59,26 @@ func underMediaRoot(value, path string) (file string, ok bool) {
 // again, the same or another, once every link of it is followed, and the file
 // is the one they lead to. A file that is not there is answered by its path:
 // to open it says so. One whose links cannot be followed for any other reason
-// is refused.
-func heldTo(clean string, roots []string, links bool) (file string, ok bool) {
+// is refused; one of a root that does not answer is storage.ErrAway.
+func heldTo(clean string, roots []string, links bool) (file string, ok bool, err error) {
 	if !underAny(clean, roots) {
-		return clean, false
+		return clean, false, nil
 	}
 	if !links {
-		return clean, true
+		return clean, true, nil
 	}
-	real, err := filepath.EvalSymlinks(clean)
+	real, err := storage.EvalSymlinks(context.Background(), clean)
 	if errors.Is(err, fs.ErrNotExist) {
-		return clean, true
+		return clean, true, nil
+	}
+	if errors.Is(err, storage.ErrAway) {
+		return clean, false, err
 	}
 	if err != nil {
-		return clean, false
+		return clean, false, nil
 	}
-	return real, underAnyResolved(clean, real, roots)
+	ok, err = underAnyResolved(clean, real, roots)
+	return real, ok, err
 }
 
 // underAny reports whether the clean path is inside one of the folders roots.
@@ -85,21 +95,32 @@ func underAny(clean string, roots []string) bool {
 // with its own followed too; one that is not there holds nothing. written is
 // the clean path as it was named: the roots it lies in as written are read
 // first, the others only when none of those holds it, so that a hung mount
-// does not hold up what lies on another volume.
-func underAnyResolved(written, real string, roots []string) bool {
+// does not hold up what lies on another volume. err is storage.ErrAway when
+// none read holds it and one did not answer.
+func underAnyResolved(written, real string, roots []string) (bool, error) {
 	var others []string
+	var away error
 	holds := func(root string) bool {
 		r, err := followRoot(root)
+		if errors.Is(err, storage.ErrAway) {
+			away = err
+		}
+		if err == nil {
+			storage.Alias(r, root)
+		}
 		return err == nil && underRoot(real, r)
 	}
 	for _, root := range roots {
 		if !underRoot(written, root) {
 			others = append(others, root)
 		} else if holds(root) {
-			return true
+			return true, nil
 		}
 	}
-	return slices.ContainsFunc(others, holds)
+	if slices.ContainsFunc(others, holds) {
+		return true, nil
+	}
+	return false, away
 }
 
 const (
@@ -150,4 +171,6 @@ func (t *titleWarnings) outside(itemID, path, roots string) {
 
 // followRoot follows a root's links: it reads the root's volume, so one that
 // hangs holds it. A variable only so tests can see which roots are read.
-var followRoot = filepath.EvalSymlinks
+var followRoot = func(root string) (string, error) {
+	return storage.EvalSymlinks(context.Background(), root)
+}

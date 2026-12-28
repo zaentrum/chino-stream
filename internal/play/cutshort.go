@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // A tool can end with exit code 0 although the storage failed a read of its
@@ -45,7 +47,7 @@ var errStorageRead = errors.New("the storage failed a read")
 
 // statSource is os.Stat for an original; a test stands in a storage that fails
 // it.
-var statSource = os.Stat
+var statSource = statMedia
 
 // errOutsideRoots is an original outside the media roots.
 var errOutsideRoots = errors.New("outside the configured media root")
@@ -56,7 +58,7 @@ const outsideRootsAnswer = "this file is stored outside the configured media roo
 // storageError says whether err is the storage failing: the file may well be
 // read at the next try. A file that is not there or may not be read is not.
 func storageError(err error) bool {
-	if errors.Is(err, errStorageRead) {
+	if errors.Is(err, errStorageRead) || errors.Is(err, storage.ErrAway) {
 		return true
 	}
 	for _, errno := range storageErrnos {
@@ -67,12 +69,15 @@ func storageError(err error) bool {
 	return false
 }
 
-// sourceError answers a request whose source could not be resolved: 404, or
-// 502, as for a failed run, where the storage failed a read of it. The answer
-// names no file: err, which may, goes to the log.
+// sourceError answers a request whose source could not be resolved: 404, 502,
+// as for a failed run, where the storage failed a read of it, or 503 where its
+// root did not answer. The answer names no file: err, which may, goes to the
+// log.
 func sourceError(w http.ResponseWriter, err error) {
 	log.Printf("source: %v", err)
 	switch {
+	case errors.Is(err, storage.ErrAway):
+		storageAway(w)
 	case errors.Is(err, errStorageRead):
 		http.Error(w, "source read failed", http.StatusBadGateway)
 	case errors.Is(err, errNotPlayable):
@@ -147,7 +152,13 @@ type sourceFile interface {
 }
 
 // openSource opens a source for the server's own reads (tests fail them).
-var openSource = func(path string) (sourceFile, error) { return os.Open(path) }
+var openSource = func(path string) (sourceFile, error) {
+	f, err := openMedia(path)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
 
 // durationTail is how much of a file's end tailReadable reads: what ffprobe
 // reads there first for a duration.

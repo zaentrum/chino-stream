@@ -40,7 +40,10 @@ func serveSRTAsWebVTT(w http.ResponseWriter, r *http.Request, path string, st os
 		http.Error(w, "subtitle file too large", http.StatusBadGateway)
 		return
 	}
-	src, err := os.ReadFile(path)
+	src, err := readMedia(path)
+	if answeredAway(w, err) {
+		return
+	}
 	if err != nil {
 		http.Error(w, "subtitle file missing", http.StatusNotFound)
 		return

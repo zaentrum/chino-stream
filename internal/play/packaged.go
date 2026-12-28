@@ -29,6 +29,7 @@ import (
 	"github.com/zaentrum/chino-stream/internal/catalog"
 	"github.com/zaentrum/chino-stream/internal/metrics"
 	"github.com/zaentrum/chino-stream/internal/pkgmanifest"
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // packagedFile is the file rel of the package the request r is served from
@@ -49,13 +50,18 @@ func (h *HLSHandler) packagedFile(r *http.Request, rel ...string) (path string, 
 		return "", nil, err
 	}
 	caps := capsOf(r)
-	if tallFile(p, caps, rel) {
+	if tall, err := tallFile(p, caps, rel); err != nil {
+		return "", nil, err
+	} else if tall {
 		return "", nil, errTaller
 	}
 	return p.path(rel...), func() string {
 		h.Packages.forgetComplete(p.dir)
 		again, _, err := h.Packages.itemPackageAgain(r.Context(), itemID, pin, false)
-		if err != nil || again == nil || again.dir == p.dir || tallFile(again, caps, rel) {
+		if err != nil || again == nil || again.dir == p.dir {
+			return ""
+		}
+		if tall, err := tallFile(again, caps, rel); tall || err != nil {
 			return ""
 		}
 		return again.path(rel...)
@@ -65,13 +71,16 @@ func (h *HLSHandler) packagedFile(r *http.Request, rel ...string) (path string, 
 // packagedError answers a packaged request there is no path for: 403 for a
 // rendition over the request's limit; else one katalog-api could not resolve
 // (down, nothing cached of the item): 502, which players retry, where a file
-// that is not there is a 404.
+// that is not there is a 404. A root that did not answer is 503 (away.go).
 func packagedError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errTaller) {
 		refuseTaller(w)
 		return
 	}
 	log.Printf("resolve: %v", err)
+	if answeredAway(w, err) {
+		return
+	}
 	http.Error(w, "catalog unavailable", http.StatusBadGateway)
 }
 
@@ -211,12 +220,15 @@ func servePlaylistCachedTransform(w http.ResponseWriter, r *http.Request, path, 
 // the query its transform's output depends on (serveRenditionPlaylist: the
 // version of the init segment it names).
 func servePlaylistCachedVariant(w http.ResponseWriter, r *http.Request, path, query string, retry func() string, variant string, transform func(string) string) []byte {
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil && retry != nil {
 		if again := retry(); again != "" {
 			path = again
-			st, err = os.Stat(path)
+			st, err = statMedia(path)
 		}
+	}
+	if answeredAway(w, err) {
+		return nil
 	}
 	if err != nil {
 		http.Error(w, "playlist not found", http.StatusNotFound)
@@ -230,6 +242,9 @@ func servePlaylistCachedVariant(w http.ResponseWriter, r *http.Request, path, qu
 	if !keep {
 		// served as before, rewritten whole, and kept by no cache
 		raw, err := readPackagedBytes(path, st.ModTime())
+		if answeredAway(w, err) {
+			return nil
+		}
 		if err != nil {
 			http.Error(w, "playlist not found", http.StatusNotFound)
 			return nil
@@ -257,6 +272,9 @@ func servePlaylistCachedVariant(w http.ResponseWriter, r *http.Request, path, qu
 	// every first-fetch of a freshly-cached playlist would still hit
 	// NFS and the warm-pool buys nothing for the playlist leg.
 	raw, err := readPackagedBytes(path, st.ModTime())
+	if answeredAway(w, err) {
+		return nil
+	}
 	if err != nil {
 		http.Error(w, "playlist not found", http.StatusNotFound)
 		return nil
@@ -480,11 +498,11 @@ func (h *HLSHandler) PackagedRenditionPlaylist(w http.ResponseWriter, r *http.Re
 // coarse, its modification time as they were. The segments' URIs are as
 // before; a playlist none of whose inits is there is served as it is.
 func serveRenditionPlaylist(w http.ResponseWriter, r *http.Request, path string, retry func() string) {
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil && retry != nil {
 		if again := retry(); again != "" {
 			path = again
-			st, err = os.Stat(path)
+			st, err = statMedia(path)
 		}
 	}
 	var versions map[string]string
@@ -510,7 +528,7 @@ func serveRenditionPlaylist(w http.ResponseWriter, r *http.Request, path string,
 }
 
 // readInit reads an init segment from the store (a test counts its reads).
-var readInit = os.ReadFile
+var readInit = readMedia
 
 // maxInitBytes caps what an #EXT-X-MAP names that is read to name its
 // version: an init segment is a few kilobytes, the schemas' validator reads
@@ -603,7 +621,7 @@ func initVersions(dir string, uris []string) map[string]string {
 // the path's load lock — once it is another; "" when there is none, or it is
 // no file of at most maxInitBytes.
 func initVersionAt(path string) string {
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil || !st.Mode().IsRegular() || st.Size() > maxInitBytes {
 		return ""
 	}
@@ -623,7 +641,7 @@ func initVersionAt(path string) string {
 	storePackaged(path, data, st.ModTime())
 	// kept only while the file read is the one stat'ed: one renamed into
 	// place meanwhile is read again by the next request
-	if after, err := os.Stat(path); err == nil && fileIDOf(after) == id {
+	if after, err := statMedia(path); err == nil && fileIDOf(after) == id {
 		e := &initVersionEntry{id: id, version: version}
 		e.used.Store(time.Now().UnixNano())
 		initVersionCache.Store(path, e)
@@ -685,12 +703,15 @@ func serveInitSegment(w http.ResponseWriter, r *http.Request, path string, retry
 		servePackagedStaticRetry(w, r, path, retry, "video/mp4", "init not found")
 		return
 	}
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil && retry != nil {
 		if again := retry(); again != "" {
 			path = again
-			st, err = os.Stat(path)
+			st, err = statMedia(path)
 		}
+	}
+	if answeredAway(w, err) {
+		return
 	}
 	if err != nil {
 		http.Error(w, "init not found", http.StatusNotFound)
@@ -740,12 +761,15 @@ func (h *HLSHandler) PackagedIframesPlaylist(w http.ResponseWriter, r *http.Requ
 // carrying the request's query; retry, when set, finds it anew should it be
 // missing.
 func serveIframesPlaylist(w http.ResponseWriter, r *http.Request, path string, retry func() string) {
-	body, err := os.ReadFile(path)
+	body, err := readMedia(path)
 	if err != nil && retry != nil {
 		if again := retry(); again != "" {
 			path = again
-			body, err = os.ReadFile(again)
+			body, err = readMedia(again)
 		}
+	}
+	if answeredAway(w, err) {
+		return
 	}
 	if err != nil {
 		http.Error(w, "iframes not found", http.StatusNotFound)
@@ -901,18 +925,24 @@ func servePackagedStaticRetry(w http.ResponseWriter, r *http.Request, path strin
 // its whole path, so it goes to the log only.
 func readFailed(w http.ResponseWriter, err error) {
 	log.Printf("packaged: read failed: %v", err)
+	if answeredAway(w, err) {
+		return
+	}
 	http.Error(w, "read failed", http.StatusInternalServerError)
 }
 
 // servePackagedStaticTimed is servePackagedStaticRetry, returning how long
 // reading the file from the storage took (0: it was in memory, or not read).
 func servePackagedStaticTimed(w http.ResponseWriter, r *http.Request, path string, retry func() string, contentType, notFoundMsg string) time.Duration {
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil && retry != nil {
 		if again := retry(); again != "" {
 			path = again
-			st, err = os.Stat(path)
+			st, err = statMedia(path)
 		}
+	}
+	if answeredAway(w, err) {
+		return 0
 	}
 	if err != nil {
 		http.Error(w, notFoundMsg, http.StatusNotFound)
@@ -948,7 +978,7 @@ func servePackagedStaticTimed(w http.ResponseWriter, r *http.Request, path strin
 	}
 
 	t0 := time.Now()
-	data, err := os.ReadFile(path)
+	data, err := readMedia(path)
 	if err != nil {
 		readFailed(w, err)
 		return 0
@@ -1147,7 +1177,7 @@ func warmRendition(p *pkgDir, rendID string, tSec float64, segments bool) (paths
 // and capture the URI that follows each EXTINF. Tag lines other than
 // EXTINF (#EXT-X-MAP, #EXT-X-ENDLIST, …) and blank lines are skipped.
 func pickWarmSegments(playlistPath string, tSec float64) []string {
-	raw, err := os.ReadFile(playlistPath)
+	raw, err := readMedia(playlistPath)
 	if err != nil {
 		return nil
 	}
@@ -1255,7 +1285,7 @@ func readPackagedBytes(path string, mtime time.Time) ([]byte, error) {
 			return entry.bytes, nil
 		}
 	}
-	data, err := os.ReadFile(path)
+	data, err := readMedia(path)
 	if err != nil {
 		return nil, err
 	}
@@ -1296,7 +1326,7 @@ func warmPackagedFile(path string) bool {
 	if path == "" {
 		return false
 	}
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil {
 		return false
 	}
@@ -1439,6 +1469,9 @@ func (r *Resolver) itemPackageManifest(ctx context.Context, itemID, pin string) 
 		a = again
 		mf, err = readPkgManifest(p)
 	}
+	if errors.Is(err, storage.ErrAway) {
+		return nil, nil, a, err
+	}
 	if err != nil {
 		mf = nil
 	}
@@ -1457,7 +1490,7 @@ func decodeManifest(raw []byte) (*pkgmanifest.Manifest, error) {
 // readManifest parses the record at path with decode, cached in
 // manifestCache until the file's mtime changes.
 func readManifest(path string, decode func([]byte) (*pkgmanifest.Manifest, error)) (*pkgmanifest.Manifest, error) {
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil {
 		return nil, err
 	}
@@ -1467,7 +1500,7 @@ func readManifest(path string, decode func([]byte) (*pkgmanifest.Manifest, error
 			return e.mf, nil
 		}
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readMedia(path)
 	if err != nil {
 		return nil, err
 	}
@@ -1514,7 +1547,7 @@ type recordTitleEntry struct {
 // recordTitle reads the title of an item record at path: a metadata.json's
 // titles.primary and the year of its releaseDate, or an item.json's title.
 func recordTitle(path string) (string, int) {
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil {
 		return "", 0
 	}
@@ -1523,7 +1556,7 @@ func recordTitle(path string) (string, int) {
 			return e.title, e.year
 		}
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readMedia(path)
 	if err != nil {
 		return "", 0
 	}
@@ -1843,7 +1876,7 @@ func packagedSubtitleTracks(subs []pkgmanifest.Subtitle) []map[string]any {
 // packagedCache.
 func readPackagedMaster(p *pkgDir) (string, error) {
 	path := p.path("hls", "master.m3u8")
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil {
 		return "", err
 	}

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/zaentrum/chino-stream/internal/metrics"
+	"github.com/zaentrum/chino-stream/internal/storage"
 	"github.com/zaentrum/chino-stream/internal/streamcopy"
 )
 
@@ -151,7 +152,10 @@ func (h *HLSHandler) streamIndex(ctx context.Context, src *source) (*streamcopy.
 	if src.fromPackage() || src.file == "" || src.probe == nil {
 		return nil, indexFailed, "no original"
 	}
-	st, err := os.Stat(src.file)
+	st, err := statMedia(src.file)
+	if errors.Is(err, storage.ErrAway) {
+		return nil, indexFailed, storage.ErrAway.Error()
+	}
 	if err != nil {
 		return nil, indexFailed, err.Error()
 	}
@@ -326,6 +330,10 @@ func (h *HLSHandler) loadStreamIndex(src *source, st os.FileInfo) *streamIndexEn
 		if !h.streamIndexes.enqueue(copyScanJob{path: src.file, size: st.Size(), mtime: st.ModTime(), probe: *probe, dir: dir}, h) {
 			e.until = time.Now().Add(copyIndexRetry)
 		}
+	case errors.Is(err, storage.ErrAway):
+		// Kept for nobody: the next request asks the root again.
+		e.state, e.why, e.until = indexFailed, storage.ErrAway.Error(), time.Now()
+		log.Printf("stream copy index of %s: %v", filepath.Base(src.file), err)
 	case permanentCopyError(err):
 		metrics.CopyIndexes.WithLabelValues("failed").Inc()
 		e.state, e.why = indexFailed, err.Error()
@@ -394,7 +402,7 @@ func safeIndexOriginal(path string, st os.FileInfo, probe *Probe) (ix *streamcop
 // streamcopy's Matroska or MP4 index, checked against the probe. A Matroska
 // file without usable Cues comes back with its index and ErrNoIndex.
 func indexOriginal(path string, st os.FileInfo, probe *Probe) (*streamcopy.Index, error) {
-	f, err := os.Open(path)
+	f, err := openMedia(path)
 	if err != nil {
 		return nil, err
 	}
@@ -405,6 +413,9 @@ func indexOriginal(path string, st os.FileInfo, probe *Probe) (*streamcopy.Index
 		ix, err = streamcopy.IndexMatroska(f, st.Size(), o)
 	} else {
 		ix, err = streamcopy.IndexMP4(f, st.Size(), o)
+	}
+	if away := f.Err(); away != nil {
+		return nil, away
 	}
 	if err != nil {
 		return nil, err
@@ -514,7 +525,7 @@ func writePersistedPlan(dir, path string, st os.FileInfo, plan *passPlan, why st
 // could not be made): new sessions of it take the encode path, until the
 // file changes when the failure is about the file, else for a while.
 func (h *HLSHandler) copyFailed(src *source, reason string, err error) {
-	st, serr := os.Stat(src.file)
+	st, serr := statMedia(src.file)
 	if serr != nil {
 		return
 	}
@@ -603,7 +614,7 @@ func (h *HLSHandler) runCopyJob(j copyScanJob) {
 				h.passPlanFailed(j, err)
 				return
 			}
-			if st, serr := os.Stat(j.path); serr == nil && st.Size() == j.size && st.ModTime().Equal(j.mtime) {
+			if st, serr := statMedia(j.path); serr == nil && st.Size() == j.size && st.ModTime().Equal(j.mtime) {
 				h.putScanned(j, st, nil, err)
 			} else {
 				h.streamIndexes.dropPending(j.path)
@@ -612,6 +623,12 @@ func (h *HLSHandler) runCopyJob(j copyScanJob) {
 	}()
 	if beforeBuild != nil {
 		beforeBuild()
+	}
+	// One builder for every root: a file of one that does not answer is left
+	// to a later session, so that the queue goes on.
+	if storage.Stalled(j.path) {
+		h.streamIndexes.dropPending(j.path)
+		return
 	}
 	if j.passPlan != nil {
 		j.passPlan()
@@ -624,7 +641,7 @@ func (h *HLSHandler) runCopyJob(j copyScanJob) {
 // keyframes, at copyScanRate, and keeps the index (or why there is none).
 func (h *HLSHandler) scanCopyIndex(j copyScanJob) {
 	t0 := time.Now()
-	st, err := os.Stat(j.path)
+	st, err := statMedia(j.path)
 	if err != nil || st.Size() != j.size || !st.ModTime().Equal(j.mtime) {
 		h.streamIndexes.dropPending(j.path) // gone or changed: a later session asks anew
 		return
@@ -634,7 +651,7 @@ func (h *HLSHandler) scanCopyIndex(j copyScanJob) {
 		h.putScanned(j, st, ix, err)
 		return
 	}
-	f, err := os.Open(j.path)
+	f, err := openMedia(j.path)
 	if err != nil {
 		h.putScanned(j, st, nil, err) // the storage's: tried again after a while
 		return
@@ -642,6 +659,9 @@ func (h *HLSHandler) scanCopyIndex(j copyScanJob) {
 	defer f.Close()
 	if err = safeScan(ix, f, j.path); err == nil {
 		err = ix.Check()
+	}
+	if away := f.Err(); away != nil {
+		err = away
 	}
 	metrics.CopyIndexDuration.WithLabelValues("scan").Observe(time.Since(t0).Seconds())
 	if err != nil {
@@ -673,6 +693,10 @@ func safeScan(ix *streamcopy.Index, f io.ReaderAt, path string) (err error) {
 func (h *HLSHandler) putScanned(j copyScanJob, st os.FileInfo, ix *streamcopy.Index, err error) {
 	e := &streamIndexEntry{size: st.Size(), mtime: st.ModTime(), ix: ix}
 	switch {
+	case errors.Is(err, storage.ErrAway):
+		log.Printf("stream copy scan of %s: %v — a later session asks anew", filepath.Base(j.path), err)
+		h.streamIndexes.dropPending(j.path)
+		return
 	case err == nil:
 		writePersistedIndex(j.dir, j.path, st, ix, "")
 	case permanentCopyError(err):

@@ -99,8 +99,8 @@ func (h *HLSHandler) extraPackage(ctx context.Context, itemID, extraID string, f
 		return nil, nil
 	}
 	ref := catalog.PackageRef{Dir: x.Dir, Record: x.Record}
-	if !h.Packages.ready(ref, true) {
-		return nil, nil
+	if ok, err := h.Packages.ready(ref, true); !ok {
+		return nil, err
 	}
 	return pkgDirOf(ref), nil
 }
@@ -114,7 +114,10 @@ func (h *HLSHandler) extraFile(w http.ResponseWriter, r *http.Request, rel ...st
 	if p == nil {
 		return "", nil
 	}
-	if tallFile(p, capsOf(r), rel) {
+	if tall, err := tallFile(p, capsOf(r), rel); err != nil {
+		packagedError(w, err)
+		return "", nil
+	} else if tall {
 		refuseTaller(w)
 		return "", nil
 	}
@@ -141,7 +144,10 @@ func (h *HLSHandler) extraRetry(r *http.Request, p *pkgDir, rel ...string) (stri
 	return p.path(rel...), func() string {
 		h.Packages.forgetComplete(p.dir)
 		again, err := h.extraPackage(r.Context(), chi.URLParam(r, "itemId"), chi.URLParam(r, "extraId"), true)
-		if err != nil || again == nil || again.dir == p.dir || tallFile(again, capsOf(r), rel) {
+		if err != nil || again == nil || again.dir == p.dir {
+			return ""
+		}
+		if tall, err := tallFile(again, capsOf(r), rel); tall || err != nil {
 			return ""
 		}
 		return again.path(rel...)

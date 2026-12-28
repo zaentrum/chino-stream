@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/zaentrum/chino-stream/internal/pkgmanifest"
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // What an on-the-fly transcode reads (hls.go): the original file while there
@@ -77,14 +77,18 @@ var errNotPlayable = errors.New("not playable: the original was retired and its 
 // packageSource is the package of the item itemID as an on-the-fly source,
 // the version pin selects as for its renditions; nil when there is none.
 // notPlayable when katalog-api names a package none of whose folders can be
-// read (missing, not complete, its record broken).
-func packageSource(ctx context.Context, packages *Resolver, itemID, pin string) (src *source, notPlayable bool) {
+// read (missing, not complete, its record broken). away is storage.ErrAway
+// when its root did not answer: then neither is known.
+func packageSource(ctx context.Context, packages *Resolver, itemID, pin string) (src *source, notPlayable bool, away error) {
 	p, mf, a, err := packages.itemPackageManifest(ctx, itemID, pin)
+	if errors.Is(err, storage.ErrAway) {
+		return nil, false, err
+	}
 	if p != nil && mf != nil && len(mf.Renditions.Video) > 0 {
 		probe := packageProbe(mf)
-		return &source{key: sourceKey(itemID, p), pkg: p, mf: mf, probe: &probe}, false
+		return &source{key: sourceKey(itemID, p), pkg: p, mf: mf, probe: &probe}, false, nil
 	}
-	return nil, err == nil && (p != nil || hasPackage(a))
+	return nil, err == nil && (p != nil || hasPackage(a)), nil
 }
 
 // sourceKey is the transcode cache's key of the package p of id: another
@@ -236,7 +240,7 @@ type renditionEntry struct {
 // the bytes a packaged client is served). Its URIs must be file names in
 // its own folder, as the packager writes them.
 func readRendition(path string) (*rendition, error) {
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil {
 		return nil, err
 	}

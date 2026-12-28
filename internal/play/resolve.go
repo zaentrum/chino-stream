@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"log"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/zaentrum/chino-stream/internal/catalog"
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // Where a package is: katalog-api says, chino-stream never works it out.
@@ -294,8 +294,8 @@ func (r *Resolver) itemPackage(ctx context.Context, itemID, pin string, gate boo
 	if err != nil {
 		return nil, a, err
 	}
-	if p := r.choose(a, pin, gate); p != nil || !hasPackage(a) {
-		return p, a, nil
+	if p, err := r.choose(a, pin, gate); p != nil || err != nil || !hasPackage(a) {
+		return p, a, err
 	}
 	// The answer names a package none of whose folders may be served: one
 	// may have been removed since it was answered. Ask once more (at most
@@ -303,7 +303,8 @@ func (r *Resolver) itemPackage(ctx context.Context, itemID, pin string, gate boo
 	if again, err := r.item(ctx, itemID, true); err == nil {
 		a = again
 	}
-	return r.choose(a, pin, gate), a, nil
+	p, err := r.choose(a, pin, gate)
+	return p, a, err
 }
 
 // itemPackageAgain is itemPackage once more after a file was missing from
@@ -314,29 +315,48 @@ func (r *Resolver) itemPackageAgain(ctx context.Context, itemID, pin string, gat
 	if err != nil {
 		return nil, a, err
 	}
-	return r.choose(a, pin, gate), a, nil
+	p, err := r.choose(a, pin, gate)
+	return p, a, err
 }
 
-// choose picks the package to serve of answer a (see itemPackage).
-func (r *Resolver) choose(a catalog.Playback, pin string, gate bool) *pkgDir {
+// choose picks the package to serve of answer a (see itemPackage). err is
+// storage.ErrAway where the root of a folder it asks did not answer: no other
+// version is served for that one then.
+func (r *Resolver) choose(a catalog.Playback, pin string, gate bool) (*pkgDir, error) {
 	if pin != "" {
 		refs := a.Previous
 		if a.Package != nil {
 			refs = append([]catalog.PackageRef{*a.Package}, refs...)
 		}
 		for _, ref := range refs {
-			if ref.VersionID == pin && r.ready(ref, gate) {
-				return pkgDirOf(ref)
+			if ref.VersionID != pin {
+				continue
+			}
+			if ok, err := r.ready(ref, gate); ok || err != nil {
+				return servedFrom(ref, err)
 			}
 		}
 	}
-	if a.Package != nil && r.ready(*a.Package, gate) {
-		return pkgDirOf(*a.Package)
+	if a.Package != nil {
+		if ok, err := r.ready(*a.Package, gate); ok || err != nil {
+			return servedFrom(*a.Package, err)
+		}
 	}
-	if len(a.Previous) > 0 && r.ready(a.Previous[0], gate) {
-		return pkgDirOf(a.Previous[0])
+	if len(a.Previous) > 0 {
+		if ok, err := r.ready(a.Previous[0], gate); ok || err != nil {
+			return servedFrom(a.Previous[0], err)
+		}
 	}
-	return nil
+	return nil, nil
+}
+
+// servedFrom is choose's answer for the folder ref that ready answered: the
+// folder, or why it cannot be told.
+func servedFrom(ref catalog.PackageRef, err error) (*pkgDir, error) {
+	if err != nil {
+		return nil, err
+	}
+	return pkgDirOf(ref), nil
 }
 
 // hasPackage reports whether answer a names a package at all, played or not
@@ -348,28 +368,32 @@ func hasPackage(a catalog.Playback) bool {
 // ready reports whether the package ref may be served: a library version
 // once its .complete marker is visible (remembered, the folder never
 // changes); a package from before the library when gate is off, else while
-// its .complete is there.
-func (r *Resolver) ready(ref catalog.PackageRef, gate bool) bool {
+// its .complete is there. err is storage.ErrAway where that cannot be asked:
+// its root does not answer.
+func (r *Resolver) ready(ref catalog.PackageRef, gate bool) (bool, error) {
 	if ref.Dir == "" {
-		return false
+		return false, nil
 	}
 	p := pkgDirOf(ref)
 	if !p.library() && !gate {
-		return true
+		return true, nil
 	}
 	if p.library() {
 		if _, ok := r.complete.Load(p.dir); ok {
-			return true
+			return true, nil
 		}
 	}
-	st, err := os.Stat(filepath.Join(p.dir, ".complete"))
+	st, err := statMedia(filepath.Join(p.dir, ".complete"))
+	if errors.Is(err, storage.ErrAway) {
+		return false, err
+	}
 	if err != nil || st.IsDir() {
-		return false
+		return false, nil
 	}
 	if p.library() {
 		r.complete.Store(p.dir, struct{}{})
 	}
-	return true
+	return true, nil
 }
 
 // forgetComplete drops what is remembered of dir's .complete, when a file of

@@ -464,6 +464,9 @@ func (h *HLSHandler) serveLiveAudio(w http.ResponseWriter, r *http.Request, src 
 		path, err := h.ensurePackageAudio(r.Context(), src, audioIdx, seg)
 		if err != nil {
 			log.Printf("live %s %s/%d/%d: %v", what, src.key, audioIdx, seg, err)
+			if answeredAway(w, err) {
+				return
+			}
 			status := http.StatusBadGateway
 			if errors.Is(err, errNoAudioFrames) || errors.Is(err, errPastEnd) {
 				status = http.StatusNotFound

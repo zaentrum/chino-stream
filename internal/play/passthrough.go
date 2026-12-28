@@ -22,6 +22,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/zaentrum/chino-stream/internal/metrics"
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 // Stream-copy passthrough for on-demand items whose codecs are already
@@ -66,7 +67,7 @@ func copyStamp(st os.FileInfo) string {
 // file, and the stamp in its name: a replaced original is served nothing made
 // of the old one.
 func copyNamespace(file string) (ns, stamp string, err error) {
-	st, err := os.Stat(file)
+	st, err := statMedia(file)
 	if err != nil {
 		return "", "", err
 	}
@@ -109,7 +110,7 @@ func (h *HLSHandler) loadOrBuildPlanAt(ctx context.Context, src *source, rate in
 	// A plan kept with the persisted indexes (an MPEG-TS original's, whose
 	// item folder the cache's sweep dropped) is not made again.
 	if dir := h.indexDir(); dir != "" {
-		if st, err := os.Stat(src.file); err == nil {
+		if st, err := statMedia(src.file); err == nil {
 			if p, ok := readPersistedPlan(dir, src.file, st); ok && p.Failed == "" {
 				if b, err := json.MarshalIndent(p.Plan, "", "  "); err == nil {
 					_ = writeFileAtomic(planPath, b)
@@ -239,6 +240,9 @@ func keyframesViaMp4ff(src string, originNs int64) ([]float64, error) {
 	}
 	defer f.Close()
 	mf, err := mp4.DecodeFile(f, mp4.WithDecodeMode(mp4.DecModeLazyMdat))
+	if away := gaveUp(f); away != nil {
+		return nil, away
+	}
 	if err != nil {
 		return nil, fmt.Errorf("mp4 decode: %w", err)
 	}
@@ -273,8 +277,10 @@ func probeDurationMs(ctx context.Context, ffprobeBin, src string) (int64, error)
 		src,
 	)
 	said := &toolMessages{}
-	cmd.Stderr = said
-	out, err := cmd.Output()
+	var stdout bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, said
+	err := storage.Run(ctx, cmd, src)
+	out := stdout.Bytes()
 	// A read the storage failed is that failure, however ffprobe ended.
 	if serr := said.err(); serr != nil {
 		return 0, serr
@@ -323,10 +329,13 @@ func listKeyframes(ctx context.Context, ffprobeBin, src string, rate int64) ([]l
 // runKeyframes is one ffprobe run of listKeyframes, the file fed to it
 // (piped) or named to it.
 func runKeyframes(ctx context.Context, ffprobeBin, src string, rate int64, piped bool) ([]listedKeyframe, error) {
-	input := src
+	input, named := src, src
 	var stdin io.Reader
+	var fed sourceFile
 	if piped {
+		named = "" // fed by the server's own reads, which have the limit
 		f, err := openSource(src)
+		fed = f
 		if err != nil {
 			return nil, err
 		}
@@ -360,8 +369,16 @@ func runKeyframes(ctx context.Context, ffprobeBin, src string, rate int64, piped
 	}
 	// A failed read of the file fed to it is Wait's error when ffprobe
 	// itself ended well; one ffprobe says it had is that failure, however
-	// it ended.
+	// it ended. A read that was given up is one whatever ffprobe made of
+	// the end of its input.
+	stop := storage.Watch(ctx, cmd.Process, named)
 	err := cmd.Wait()
+	if away := stop(); away != nil && err != nil {
+		return nil, away
+	}
+	if away := gaveUp(fed); away != nil {
+		return nil, away
+	}
 	if serr := said.err(); serr != nil {
 		return nil, serr
 	}
@@ -418,6 +435,9 @@ func (h *HLSHandler) copySource(w http.ResponseWriter, r *http.Request) (*source
 	ns, stamp, err := copyNamespace(src.file)
 	if err != nil {
 		log.Printf("stream copy %s: %v", src.key, err)
+		if answeredAway(w, err) {
+			return nil, ""
+		}
 		http.Error(w, "source read failed", http.StatusBadGateway)
 		return nil, ""
 	}
@@ -477,6 +497,9 @@ func (h *HLSHandler) PassthroughPlaylist(w http.ResponseWriter, r *http.Request)
 	}
 	if err != nil {
 		log.Printf("passthrough plan %s: %v", itemID, err)
+		if answeredAway(w, err) {
+			return
+		}
 		http.Error(w, "plan failed", http.StatusBadGateway)
 		return
 	}
@@ -533,6 +556,9 @@ func (h *HLSHandler) PassthroughInit(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Printf("passthrough init %s: %v", itemID, err)
+		if answeredAway(w, err) {
+			return
+		}
 		http.Error(w, "init failed", http.StatusBadGateway)
 		return
 	}
@@ -588,6 +614,9 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 	}
 	if err != nil {
 		log.Printf("passthrough plan %s: %v", itemID, err)
+		if answeredAway(w, err) {
+			return
+		}
 		http.Error(w, "plan failed", http.StatusBadGateway)
 		return
 	}
@@ -605,6 +634,9 @@ func (h *HLSHandler) PassthroughSegment(w http.ResponseWriter, r *http.Request) 
 	})
 	if err != nil {
 		log.Printf("passthrough seg %s/%d: %v", itemID, seg, err)
+		if answeredAway(w, err) {
+			return
+		}
 		http.Error(w, "segment failed", http.StatusBadGateway)
 		return
 	}

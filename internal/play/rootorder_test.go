@@ -54,12 +54,12 @@ func TestAHungRootDoesNotHoldUpAnotherVolume(t *testing.T) {
 		roots := at("katalog") + ":" + root
 		path := filepath.Join(root, "film.mkv")
 		answers(t, "an original", func() {
-			if file, ok := underMediaRoot(roots, path); !ok || file != at("vol/arch/film.mkv") {
+			if file, ok, _ := underMediaRoot(roots, path); !ok || file != at("vol/arch/film.mkv") {
 				t.Errorf("original under %s: %q, %v", root, file, ok)
 			}
 		})
 		answers(t, "a subtitle", func() {
-			if _, ok := (&Handler{MediaRoot: roots}).servable(path); !ok {
+			if _, ok, _ := (&Handler{MediaRoot: roots}).servable(path); !ok {
 				t.Errorf("subtitle under %s refused", root)
 			}
 		})
@@ -89,10 +89,10 @@ func TestTheOtherRootsAreStillTriedForALink(t *testing.T) {
 	link("vol/arch/across.mkv", at("katalog/media/film.mkv"))
 	link("vol/arch/out.mkv", at("outside/film.mkv"))
 	roots := at("katalog") + ":" + at("vol/arch")
-	if file, ok := underMediaRoot(roots, at("vol/arch/across.mkv")); !ok || file != at("katalog/media/film.mkv") {
+	if file, ok, _ := underMediaRoot(roots, at("vol/arch/across.mkv")); !ok || file != at("katalog/media/film.mkv") {
 		t.Errorf("across: %q, %v", file, ok)
 	}
-	if _, ok := underMediaRoot(roots, at("vol/arch/out.mkv")); ok {
+	if _, ok, _ := underMediaRoot(roots, at("vol/arch/out.mkv")); ok {
 		t.Error("a link out of every root is opened")
 	}
 }

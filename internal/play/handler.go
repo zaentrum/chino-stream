@@ -24,6 +24,7 @@ import (
 
 	"github.com/zaentrum/chino-stream/internal/auth"
 	"github.com/zaentrum/chino-stream/internal/catalog"
+	"github.com/zaentrum/chino-stream/internal/storage"
 )
 
 type Handler struct {
@@ -165,12 +166,18 @@ func (h *Handler) SidecarSubtitle(w http.ResponseWriter, r *http.Request) {
 	// files next to an original (sources/<id>/) and the arrivals — or in the
 	// package store a deployment whose media root is still its old media/
 	// folder serves its packages' subtitles from.
-	clean, ok := h.servable(clean)
+	clean, ok, err := h.servable(clean)
+	if answeredAway(w, err) {
+		return
+	}
 	if !ok {
 		http.Error(w, "subtitle path outside allowed roots", http.StatusForbidden)
 		return
 	}
-	st, err := os.Stat(clean)
+	st, err := statMedia(clean)
+	if answeredAway(w, err) {
+		return
+	}
 	if err != nil {
 		http.Error(w, "subtitle file missing", http.StatusNotFound)
 		return
@@ -197,7 +204,7 @@ func (h *Handler) SidecarSubtitle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Last-Modified", st.ModTime().UTC().Format(http.TimeFormat))
-	http.ServeFile(w, r, clean)
+	serveMediaFile(w, r, clean, st)
 }
 
 // styledSubtitleMIME is the wire MIME of a styled original by the catalog's
@@ -305,11 +312,17 @@ func (h *Handler) servePackageFile(w http.ResponseWriter, r *http.Request, itemI
 	case errors.Is(err, errOutsidePackage):
 		http.Error(w, "the file is no file of its title's package", http.StatusForbidden)
 		return
+	case errors.Is(err, storage.ErrAway):
+		storageAway(w)
+		return
 	case err != nil:
 		http.Error(w, "catalog: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	st, err := os.Stat(real)
+	st, err := statMedia(real)
+	if answeredAway(w, err) {
+		return
+	}
 	if err != nil || !st.Mode().IsRegular() {
 		http.Error(w, "file missing", http.StatusNotFound)
 		return
@@ -320,7 +333,7 @@ func (h *Handler) servePackageFile(w http.ResponseWriter, r *http.Request, itemI
 	w.Header().Set("ETag", fmt.Sprintf(`"%x-%x"`, st.Size(), st.ModTime().UnixNano()))
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Last-Modified", st.ModTime().UTC().Format(http.TimeFormat))
-	http.ServeFile(w, r, real)
+	serveMediaFile(w, r, real, st)
 }
 
 // errOutsidePackage is a file that is no file of its title's package.
@@ -336,11 +349,13 @@ var errOutsidePackage = errors.New("outside the title's package")
 // It answers fs.ErrNotExist for a file that is not there, errOutsidePackage
 // for one anywhere else.
 func (h *Handler) packageFile(ctx context.Context, itemID, path, sub string) (string, error) {
-	real, err := filepath.EvalSymlinks(filepath.Clean(path))
+	real, err := storage.EvalSymlinks(ctx, filepath.Clean(path))
 	if err != nil {
 		return "", err
 	}
-	if !h.servableResolved(filepath.Clean(path), real) {
+	if ok, err := h.servableResolved(filepath.Clean(path), real); err != nil {
+		return "", err
+	} else if !ok {
 		return "", errOutsidePackage
 	}
 	for _, again := range []bool{false, true} {
@@ -356,7 +371,11 @@ func (h *Handler) packageFile(ctx context.Context, itemID, path, sub string) (st
 			refs = append(refs, *pb.Package)
 		}
 		for _, ref := range refs {
-			if dir, err := filepath.EvalSymlinks(filepath.Join(ref.Dir, sub)); err == nil && underRoot(real, dir) {
+			dir, err := storage.EvalSymlinks(ctx, filepath.Join(ref.Dir, sub))
+			if errors.Is(err, storage.ErrAway) {
+				return "", err
+			}
+			if err == nil && underRoot(real, dir) {
 				return real, nil
 			}
 		}
@@ -366,14 +385,14 @@ func (h *Handler) packageFile(ctx context.Context, itemID, path, sub string) (st
 
 // servableResolved is servable of a path whose links are followed, each root
 // with its own followed too; written is the path as it was named.
-func (h *Handler) servableResolved(written, real string) bool {
+func (h *Handler) servableResolved(written, real string) (bool, error) {
 	return underAnyResolved(written, real, append([]string{legacyPackageStore}, mediaRoots(h.MediaRoot)...))
 }
 
 // servable is the file to open for a clean path a subtitle of a package is
 // served from, under a media root or in the package store, and whether it is
 // one. Its links are followed where there are several media roots (roots.go).
-func (h *Handler) servable(clean string) (file string, ok bool) {
+func (h *Handler) servable(clean string) (file string, ok bool, err error) {
 	roots := mediaRoots(h.MediaRoot)
 	return heldTo(clean, append([]string{legacyPackageStore}, roots...), len(roots) > 1)
 }
@@ -438,12 +457,15 @@ func (h *Handler) EmbeddedSubtitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "db: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	clean, ok := underMediaRoot(h.MediaRoot, path)
-	if !ok {
-		h.outsideRoots(w, r, itemID, path, fromPackage)
-		return
+	clean, ok, err := underMediaRoot(h.MediaRoot, path)
+	if err == nil {
+		if !ok {
+			h.outsideRoots(w, r, itemID, path, fromPackage)
+			return
+		}
+		_, err = statSource(clean)
 	}
-	if _, err := statSource(clean); err != nil {
+	if err != nil {
 		h.unreadableOriginal(w, r, itemID, err, fromPackage)
 		return
 	}
@@ -520,6 +542,10 @@ func (h *Handler) serveLiveSubtitle(w http.ResponseWriter, r *http.Request, src 
 	}
 	if err != nil {
 		log.Printf("subtitle %s (live): %v", label, err)
+		if workerAway(err) {
+			storageAway(w)
+			return
+		}
 		status, retry := liveStatus(err)
 		switch status {
 		case http.StatusServiceUnavailable:
@@ -552,7 +578,10 @@ const maxPackageSubtitle = 16 << 20
 // shifted in Go (webvtt.go).
 func (h *Handler) serveShiftedSubtitle(w http.ResponseWriter, r *http.Request, path, label string) {
 	startSec := subtitleStart(r)
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
+	if answeredAway(w, err) {
+		return
+	}
 	if err != nil {
 		http.Error(w, "subtitle file missing", http.StatusNotFound)
 		return
@@ -561,7 +590,10 @@ func (h *Handler) serveShiftedSubtitle(w http.ResponseWriter, r *http.Request, p
 		http.Error(w, "subtitle file too large", http.StatusBadGateway)
 		return
 	}
-	doc, err := os.ReadFile(path)
+	doc, err := readMedia(path)
+	if answeredAway(w, err) {
+		return
+	}
 	if err == nil {
 		doc, err = shiftWebVTT(doc, float64(startSec))
 	}
@@ -620,6 +652,9 @@ func (h *Handler) serveSubtitleExtract(w http.ResponseWriter, r *http.Request, s
 		log.Printf("subtitle extract %s: %v", label, err)
 		// Not for as long as the subtitle itself: the next request may get it.
 		w.Header().Set("Cache-Control", "no-store")
+		if answeredAway(w, err) {
+			return
+		}
 		http.Error(w, "subtitle extract failed", http.StatusBadGateway)
 		return
 	}
@@ -681,10 +716,12 @@ func extractSubtitle(ctx context.Context, ffmpegBin, src string, idx, startSec i
 // read. false when the item has no package either: the caller answers as it
 // did.
 func (h *Handler) noOriginal(w http.ResponseWriter, r *http.Request, itemID string, serve func(*source)) bool {
-	src, notPlayable := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
+	src, notPlayable, away := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
 	switch {
 	case src != nil:
 		serve(src)
+	case away != nil:
+		sourceError(w, away)
 	case notPlayable:
 		http.Error(w, errNotPlayable.Error(), http.StatusNotFound)
 	default:
@@ -699,9 +736,13 @@ func (h *Handler) noOriginal(w http.ResponseWriter, r *http.Request, itemID stri
 // for any failed read (sourceError) — a 404 would say the title was removed.
 func (h *Handler) unreadableOriginal(w http.ResponseWriter, r *http.Request, itemID string, err error, serve func(*source)) {
 	if storageError(err) {
-		if src, _ := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v")); src != nil {
+		src, _, away := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
+		if src != nil {
 			serve(src)
 			return
+		}
+		if away != nil {
+			err = away
 		}
 		sourceError(w, fmt.Errorf("%w: %w", errStorageRead, err))
 		return
@@ -719,9 +760,14 @@ func (h *Handler) unreadableOriginal(w http.ResponseWriter, r *http.Request, ite
 // MEDIA_ROOT - the original is not retired, so errNotPlayable would not be
 // true of it.
 func (h *Handler) outsideRoots(w http.ResponseWriter, r *http.Request, itemID, path string, serve func(*source)) {
-	if src, _ := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v")); src != nil {
+	src, _, away := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
+	if src != nil {
 		outsideWarnings.outside(itemID, path, h.MediaRoot)
 		serve(src)
+		return
+	}
+	if away != nil {
+		sourceError(w, away)
 		return
 	}
 	// A server-side misconfiguration, not a client error: the asset is
@@ -812,13 +858,15 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "db: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	clean, ok := underMediaRoot(h.MediaRoot, path)
-	if !ok {
-		h.outsideRoots(w, r, itemID, path, fromPackage)
-		return
+	clean, ok, err := underMediaRoot(h.MediaRoot, path)
+	if err == nil {
+		if !ok {
+			h.outsideRoots(w, r, itemID, path, fromPackage)
+			return
+		}
+		_, err = statSource(clean)
 	}
-
-	if _, err := statSource(clean); err != nil {
+	if err != nil {
 		h.unreadableOriginal(w, r, itemID, err, fromPackage)
 		return
 	}
@@ -826,6 +874,9 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// err names the file, so it goes to the log only.
 		log.Printf("play/info %s: %v", itemID, err)
+		if answeredAway(w, err) {
+			return
+		}
 		answer := "probe failed"
 		if errors.Is(err, errStorageRead) {
 			answer = "source read failed"

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 
 	"github.com/Eyevinn/mp4ff/mp4"
@@ -65,7 +64,7 @@ func packageAudioDir(src *source, n int) string { return src.pkg.path(src.mf.Ren
 
 // readPackaged is a package file's bytes, through packagedCache.
 func readPackaged(path string) ([]byte, error) {
-	st, err := os.Stat(path)
+	st, err := statMedia(path)
 	if err != nil {
 		return nil, err
 	}
