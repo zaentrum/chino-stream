@@ -99,11 +99,29 @@ func secondRoot(t *testing.T) (root, film string) {
 const awayCaps = "?caps=avc,hvc,aac"
 
 // packagedRoutes are a packaged session's requests: playlists, init and
-// segments of the video and audio, a subtitle segment and /info's package,
-// and a segment asked by a request held to a highest quality, which reads the
-// package's record first.
+// segments of the video and audio, a subtitle segment and /info's package.
 var packagedRoutes = []string{"master.m3u8" + awayCaps, "v0/playlist.m3u8", "v0/init.mp4", "v0/seg-00001.m4s",
-	"v0/seg-00002.m4s", "a1/seg-00001.m4s", "s2/seg-00001.vtt", "v0/seg-00001.m4s?max_height=2160"}
+	"v0/seg-00002.m4s", "a1/seg-00001.m4s", "s2/seg-00001.vtt"}
+
+// A request held to a highest quality asks the package which renditions are
+// over it. With the root hung that cannot be read: the refusal is that the
+// storage is away, not that the rendition is too tall.
+func TestALimitedRequestOnAHungRootIsNotCalledTaller(t *testing.T) {
+	captureLog(t)
+	l := stageLibrary(t)
+	m := nameRoots(t, l.root, 250*time.Millisecond)
+	h := &HLSHandler{Catalog: catalog.New(l.katalog.srv.URL), Packages: l.packages, MediaRoot: l.root}
+	url := "/api/play/" + libItem + "/v0/seg-00001.m4s"
+	// Without a limit: the package is known from here on, its record not read.
+	if w := get(h, url); w.Code != 200 {
+		t.Fatalf("%d %q", w.Code, w.Body)
+	}
+	m.hang(l.root)
+	limited := url + "?max_height=2160"
+	answers(t, limited, func() { refusedAway(t, limited, get(h, limited)) })
+	m.answer()
+	eventuallyServed(t, limited, func() *httptest.ResponseRecorder { return get(h, limited) }, "")
+}
 
 // A packaged title whose root stops answering: every request is refused 503
 // storage-away, in the middle of a session and at its start, and once the root
@@ -113,7 +131,7 @@ func TestAPackagedTitleOnAHungRootIsRefusedAndComesBack(t *testing.T) {
 	for _, started := range []bool{true, false} {
 		l := stageLibrary(t)
 		other, _ := secondRoot(t)
-		m := nameRoots(t, l.root+":"+other, 100*time.Millisecond)
+		m := nameRoots(t, l.root+":"+other, 250*time.Millisecond)
 		// The title keeps no original: the catalog has no asset of it.
 		h := &HLSHandler{Catalog: catalog.New(l.katalog.srv.URL), Packages: l.packages, MediaRoot: l.root + ":" + other}
 		served := map[string]string{}
@@ -199,7 +217,7 @@ func TestAnOriginalOnAHungRootIsRefused(t *testing.T) {
 	l := stageLibrary(t)
 	other, film := secondRoot(t)
 	roots := l.root + ":" + other
-	m := nameRoots(t, roots, 100*time.Millisecond)
+	m := nameRoots(t, roots, 250*time.Millisecond)
 	cache := t.TempDir()
 	noPackage := newFakeLibrary(t).resolver()
 	h := &HLSHandler{Catalog: fakeKatalog(t, film), Packages: noPackage, MediaRoot: roots, FFprobeBin: probeFFprobe(t, hevcFilm),
@@ -233,7 +251,7 @@ func TestARetiredTitleOnAHungRootIsNotCalledGone(t *testing.T) {
 	captureLog(t)
 	l, h, p := retiredLibrary(t, "ffmpeg")
 	other, _ := secondRoot(t)
-	m := nameRoots(t, l.root+":"+other, 100*time.Millisecond)
+	m := nameRoots(t, l.root+":"+other, 250*time.Millisecond)
 	m.hang(l.root)
 	answers(t, "a segment", func() { refusedAway(t, "a segment", get(h, "/api/play/"+libItem+"/high/0.m4s")) })
 	answers(t, "info", func() { refusedAway(t, "info", getPlay(p, "/api/play/"+libItem+"/info")) })
@@ -377,7 +395,7 @@ func TestBackgroundWorkLeavesAHungRootAlone(t *testing.T) {
 	captureLog(t)
 	l := stageLibrary(t)
 	other, film := secondRoot(t)
-	m := nameRoots(t, l.root+":"+other, 50*time.Millisecond)
+	m := nameRoots(t, l.root+":"+other, 250*time.Millisecond)
 	h := &HLSHandler{Packages: l.packages}
 	built := 0
 	build := func() { h.runCopyJob(copyScanJob{path: film, passPlan: func() { built++ }}) }
@@ -427,7 +445,7 @@ func TestASidecarOnAHungRootIsRefused(t *testing.T) {
 	captureLog(t)
 	root, sub := secondRoot(t)
 	other, _ := secondRoot(t)
-	m := nameRoots(t, root+":"+other, 100*time.Millisecond)
+	m := nameRoots(t, root+":"+other, 250*time.Millisecond)
 	k := newStyledKatalog(t, map[string]map[string]any{
 		"/api/v1/subtitles/s1/asset": {"itemId": libItem, "path": sub, "format": "vtt"},
 		"/api/v1/subtitles/s2/asset": {"itemId": libItem, "path": sub, "format": "srt"},
@@ -514,7 +532,7 @@ func TestAMediaFileWhoseRootStopsBeforeTheBodyIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nameRoots(t, root, 100*time.Millisecond)
+	nameRoots(t, root, 250*time.Millisecond)
 	held := make(chan struct{})
 	t.Cleanup(func() { close(held) })
 	var calls atomic.Int32
@@ -537,13 +555,39 @@ func TestAMediaFileWhoseRootStopsBeforeTheBodyIsRefused(t *testing.T) {
 	}
 }
 
-// A root that is not there, or empty, is not one that is away: its titles are
-// missing files, as before, and another root's play.
+// A root emptied in the middle of a session is not away either: what is gone is
+// answered as missing.
+func TestARootEmptiedUnderASessionIsAMissingFile(t *testing.T) {
+	captureLog(t)
+	l := stageLibrary(t)
+	other, _ := secondRoot(t)
+	nameRoots(t, l.root+":"+other, time.Second)
+	h := &HLSHandler{Catalog: catalog.New(l.katalog.srv.URL), Packages: l.packages, MediaRoot: l.root + ":" + other}
+	base := "/api/play/" + libItem + "/"
+	if w := get(h, base+"v0/seg-00001.m4s"); w.Code != 200 {
+		t.Fatalf("%d %q", w.Code, w.Body)
+	}
+	if err := os.RemoveAll(l.item); err != nil {
+		t.Fatal(err)
+	}
+	if w := get(h, base+"v0/seg-00002.m4s"); w.Code != 404 {
+		t.Errorf("%d %q, want 404", w.Code, w.Body)
+	}
+}
+
+// A root that is not there, empty, or holds another storage's mark is not one
+// that is away: its titles are missing files, as before, and another root's
+// play.
 func TestARootThatIsMissingOrEmptyIsAMissingFile(t *testing.T) {
 	captureLog(t)
 	l := stageLibrary(t)
 	empty, _ := filepath.EvalSymlinks(t.TempDir())
-	for name, root := range map[string]string{"missing": filepath.Join(empty, "unmounted"), "empty": empty} {
+	other, _ := filepath.EvalSymlinks(t.TempDir())
+	if err := os.WriteFile(filepath.Join(other, ".storage.json"), []byte(`{"storage":"another"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, root := range map[string]string{"missing": filepath.Join(empty, "unmounted"), "empty": empty,
+		"another storage's mark": other} {
 		roots := l.root + ":" + root
 		nameRoots(t, roots, time.Second)
 		cache := t.TempDir()
