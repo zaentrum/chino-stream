@@ -91,8 +91,8 @@ func NewRouter(d Deps) (http.Handler, error) {
 		log.Printf("on-the-fly audio: AAC-LC via %s", aacEncoder)
 	}
 
-	// Reads of the media roots have a limit, counted for each root by itself
-	// (play/away.go).
+	// With several media roots a read of one has a limit, counted for each root
+	// by itself (play/away.go).
 	play.NameRoots(d.MediaRoot)
 
 	// One resolver for both handlers: where an item's or an extra's package

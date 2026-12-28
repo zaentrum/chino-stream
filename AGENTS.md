@@ -76,8 +76,8 @@ there is no recorded catalog to start it against.
 - The GPU: NVENC and the CUDA filters run in no test; of NVENC only the
   encoder arguments are checked.
 - A real share that hangs: the tests stand one in with calls that block and a
-  FIFO. That a kill ends an ffmpeg waiting on such a share is taken from how
-  a hard NFS mount behaves.
+  FIFO, and a process that a kill does not end with one whose kill does
+  nothing.
 - Real originals: `TestRealCues`, `TestRealFiles` and `TestStreamCopyOfRealFiles`
   run only with `MKV_SAMPLES` naming a folder of sparse samples
   (`<name>/size`, `<name>/<offset>.part`). None are committed.

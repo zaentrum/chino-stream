@@ -22,7 +22,7 @@ internal/auth/                  # OIDC bearer verification + stream pass checks 
 internal/catalog/client.go      # thin HTTP client to the catalog API
 internal/mkv/                   # Matroska: header, tracks, Cues and blocks by byte range
 internal/streamcopy/            # an original's tracks copied into CMAF: its index, its segments
-internal/storage/               # reads of the media roots, each with a limit
+internal/storage/               # reads of the media roots; with several, each with a limit
 internal/play/                  # playback core
   resolve.go                    #   where an item's or an extra's package is (katalog-api, cached)
   packaged.go                   #   pre-packaged CMAF byte-range serving
@@ -301,24 +301,37 @@ done. A window nobody asks for any more for 20 s is given up.
 
 ## A storage that is away
 
-A media root can be a volume on a server of its own, and while that server is
-away a read of it waits without an error. Every read of a file under the
-media roots therefore has a limit of 10 seconds (`internal/storage`), and a
-request that needs such a file is answered **503** `storage-away`: the title
-cannot be played now, and nothing is said about the file.
+With one media root none of this applies: its files are read as they come,
+however long that takes.
 
+With several, each root can be a volume on a server of its own, and while that
+server is away a read of it waits without an error. So that it holds up only
+its own titles, a request waits at most 10 seconds for one call of a file under
+the media roots (`internal/storage`) and is then answered **503**
+`storage-away`: the title cannot be played now, and nothing is said about the
+file. No other way to play is chosen for it, such as an encode in place of the
+package.
+
+- A call that is late goes on. A request for the same file meanwhile waits for
+  that call, and what it brings back late is kept for a minute: a player that
+  asks again after a 503 gets it. On a storage that takes 12 seconds for every
+  call, a packaged title plays, each new file at the second or third try.
 - At most 16 calls of one root run at once, so at most 16 are ever left
-  waiting; while calls of the root still come back, the next one waits its
-  turn. A root with 16 calls over the limit is refused at once.
-- With several roots, one root takes all places but one of the pools of
-  ffmpeg runs, copy segments and subtitle jobs, so the titles of another root
-  are served while one hangs.
-- The limit is one call's. A file is read in calls of at most 1 MiB, so a
-  read that is slow and goes on is never given up; that asks the storage for
-  about 100 KB/s. A single open or stat that takes longer than 10 s is a 503.
-- ffmpeg and ffprobe read their input themselves. While one runs, the server
-  opens the input again every few seconds, and kills the run only when an open
-  is not answered within the limit. How long a run takes is not judged.
+  waiting; the next one waits its turn while calls of the root come back. Only
+  a root with 16 calls over the limit is refused at once.
+- A file is read in calls of at most 1 MiB, so a read that is slow and goes on
+  is not given up; that asks the storage for about 100 KB/s.
+- Work that no request waits for (an ffmpeg run, the index or the scan of an
+  original) goes on over a late call. It ends when its root has not answered
+  three times in a row, after about 30 seconds. While ffmpeg or ffprobe runs,
+  the server opens its input again every few seconds to know. A run that a
+  kill does not end is left after 10 more seconds.
+- Each pool (ffmpeg runs, copy segments, subtitle jobs) has one place more for
+  every root beside the first, and one root holds at most as many as the pool
+  has with one: a root that hangs leaves the others theirs.
+- Each root beside the first has a file `.storage.json` at its top. A file
+  that is missing there is a missing file only while that mark can be read;
+  without it the volume is not mounted, and the answer is 503 `storage-away`.
 - The health checks ask no storage.
 
 The live worker answers the same for its roots, and chino-stream passes that
