@@ -4,16 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"runtime/debug"
+	"syscall"
 	"time"
 )
 
-// A call that is over the limit is refused to who waits for it and goes on. It
-// is not wasted: one flight runs per file and kind of call, who asks for the
-// same joins it, and one that lands after a refusal is kept for whoever was
-// refused to ask again. A player that tries again within seconds so gets what
-// its first try was too early for.
+// A call that is over the limit is refused to who waits for it and goes on. So
+// does a call whose last caller leaves once it has had its slot for a tenth of
+// the limit, and it counts as refused: a player gives a request up and asks
+// again. Such a call is not wasted: one flight runs per file and kind of call,
+// who asks for the same joins it, and one that lands after a refusal is kept
+// for whoever was refused to ask again: what it brought, or that the file is
+// not there, and no other error. A player that tries again within seconds so
+// gets what its first try was too early for.
 
 var (
 	// keepLate is how long a flight that landed after a refusal is kept: longer
@@ -104,7 +109,9 @@ func (r *root) join(key string, made *flight, run func() (any, error)) *flight {
 	return made
 }
 
-// land ends f with what it brought, and keeps it when somebody was refused it.
+// land ends f with what it brought, and keeps it when somebody was refused it:
+// a result, or that the file is not there. Any other error may be over by the
+// next ask.
 func (r *root) land(key string, f *flight, v any, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -117,7 +124,8 @@ func (r *root) land(key string, f *flight, v any, err error) {
 			delete(r.flights, key)
 		}
 	}
-	if f.call == nil || f.call.look || !f.refused || errors.Is(err, ErrAway) || r.kept+size > keepBytes {
+	failed := err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
+	if f.call == nil || f.call.look || !f.refused || failed || r.kept+size > keepBytes {
 		forget(key, f)
 		return
 	}
@@ -139,7 +147,8 @@ func (r *root) land(key string, f *flight, v any, err error) {
 
 // await waits until f is done: nil, ctx's error, or ErrAway when its call is
 // over the limit. A flight that nobody waits for any more, and nobody was
-// refused, is ended.
+// refused, is ended, unless its call has had its slot for a tenth of the limit:
+// then it goes on and counts as refused. Work has no call and is ended.
 func (r *root) await(ctx context.Context, f *flight, path string) error {
 	err := r.wait(ctx, f.done, f.call, path)
 	if err == nil {
@@ -149,6 +158,9 @@ func (r *root) await(ctx context.Context, f *flight, path string) error {
 	defer r.mu.Unlock()
 	f.waiting--
 	f.refused = f.refused || errors.Is(err, ErrAway)
+	if c := f.call; f.waiting == 0 && c != nil && !c.queued && time.Since(c.began) >= Limit()/10 {
+		f.refused = true
+	}
 	if f.waiting == 0 && !f.refused {
 		f.stop()
 		for key, x := range r.flights {

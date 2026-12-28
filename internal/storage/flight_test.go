@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -172,9 +174,111 @@ func TestForACallerThatLeftNothingIsCalled(t *testing.T) {
 	}
 }
 
-// A long read is not gone on with once who asked for it has left.
+// Of a late call what it brought is kept, and that the file is not there. Any
+// other error is over by the next ask.
+func TestWhatOfALateErrorIsKept(t *testing.T) {
+	_, far := roots(t)
+	seg := filepath.Join(far, "v0", "seg.m4s")
+	for _, c := range []struct {
+		name        string
+		spoil, mend func() error
+		late, next  error // what the late read brings, and the ask after mend
+	}{
+		{"no permission", func() error { return os.Chmod(seg, 0) }, func() error { return os.Chmod(seg, 0o644) }, fs.ErrPermission, nil},
+		{"not there", func() error { return os.Remove(seg) }, func() error { return os.WriteFile(seg, []byte("pictures"), 0o644) },
+			fs.ErrNotExist, fs.ErrNotExist},
+		{"below a file", func() error {
+			if err := os.RemoveAll(filepath.Dir(seg)); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Dir(seg), nil, 0o644)
+		}, func() error {
+			if err := os.Remove(filepath.Dir(seg)); err != nil {
+				return err
+			}
+			write(t, seg, []byte("pictures"))
+			return nil
+		}, syscall.ENOTDIR, syscall.ENOTDIR},
+	} {
+		if c.late == fs.ErrPermission && os.Geteuid() == 0 {
+			continue // root reads a file of mode 0
+		}
+		write(t, seg, []byte("pictures"))
+		SetRoots([]string{filepath.Join(filepath.Dir(far), "near"), far})
+		slow(t, short*3/2, func(_ string, n int32) bool { return n == 1 })
+		if err := c.spoil(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadFile(bg, seg); !errors.Is(err, ErrAway) {
+			t.Fatalf("%s: %v, want storage-away", c.name, err)
+		}
+		r := rootOf(seg)
+		r.mu.Lock()
+		f := r.flights["read "+seg]
+		r.mu.Unlock()
+		within(t, 5*time.Second, c.name, func() { <-f.done })
+		if !errors.Is(f.err, c.late) {
+			t.Fatalf("%s: the late read brought %v", c.name, f.err)
+		}
+		if err := c.mend(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadFile(bg, seg); !errors.Is(err, c.next) {
+			t.Errorf("%s, asked again with the file well: %v, want %v", c.name, err, c.next)
+		}
+	}
+}
+
+// A call under way for a tenth of the limit goes on when its last caller leaves
+// and is kept, as a refused one is: who gave up asks again. The time counts
+// from its slot, not from its last chunk, and one that waits for a slot ends,
+// however long it has waited.
+func TestAReadUnderWayGoesOnWithoutItsCaller(t *testing.T) {
+	_, far := roots(t)
+	t.Cleanup(SetLimit(time.Second))
+	big := filepath.Join(far, "seg.m4s")
+	write(t, big, bytes.Repeat([]byte("x"), 8*chunk))
+	calls := slow(t, 40*time.Millisecond, every) // each shorter than a tenth of the limit
+	leaving := func() context.Context {
+		ctx, cancel := context.WithCancel(bg)
+		time.AfterFunc(200*time.Millisecond, cancel)
+		return ctx
+	}
+	if _, err := ReadFile(leaving(), big); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	r := rootOf(big)
+	eventually(t, "the read ends", func() bool { return len(r.slots) == 0 })
+	b, err := ReadFile(bg, big)
+	if n := calls.Load(); err != nil || len(b) != 8*chunk || n != 10 { // the open and nine reads, once
+		t.Errorf("asked again: %d bytes, %v, after %d calls in all", len(b), err, n)
+	}
+
+	a := newAway(t, far)
+	a.hang()
+	for i := range MostHeld {
+		go func() { _, _ = Stat(bg, filepath.Join(far, fmt.Sprint(i))) }()
+	}
+	eventually(t, "every slot is taken", func() bool { return a.calls.Load() == MostHeld })
+	film := filepath.Join(far, "film.mkv")
+	if _, err := ReadFile(leaving(), film); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	_, goesOn := r.flights["read "+film]
+	r.mu.Unlock()
+	if goesOn {
+		t.Error("a read that waits for a slot goes on without its caller")
+	}
+	a.answer()
+	eventually(t, "the others end", func() bool { return len(r.slots) == 0 })
+}
+
+// A long read that has only begun is not gone on with once who asked for it has
+// left.
 func TestAReadEndsWithItsCaller(t *testing.T) {
 	_, far := roots(t)
+	t.Cleanup(SetLimit(time.Minute)) // a tenth of it is long after the third call
 	big := filepath.Join(far, "seg.m4s")
 	write(t, big, bytes.Repeat([]byte("x"), 8*chunk))
 	ctx, cancel := context.WithCancel(bg)

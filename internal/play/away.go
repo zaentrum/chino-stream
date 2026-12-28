@@ -60,10 +60,11 @@ func unheard(err error) error {
 }
 
 // mediaError answers a request whose file under the media roots gave err: 404
-// missing only for one that is not there, 403 for one that may not be read, 503
-// for one whose root does not answer. What the caller set of the file does not
-// describe the answer. err names the file by its whole path, so it goes to the
-// log only.
+// missing only for one that is not there, 503 for one whose root does not
+// answer, 500 for any other, such as one that was there and could not be read
+// (readError) or that the server may not read. What the caller set of the file
+// does not describe the answer. err names the file by its whole path, so it
+// goes to the log only.
 func mediaError(w http.ResponseWriter, err error, missing string) {
 	if errors.Is(err, context.Canceled) {
 		return // nobody hears it
@@ -71,16 +72,13 @@ func mediaError(w http.ResponseWriter, err error, missing string) {
 	for _, name := range []string{"Cache-Control", "ETag", "Last-Modified"} {
 		w.Header().Del(name)
 	}
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+	var unread readError
+	if !errors.As(err, &unread) && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
 		http.Error(w, missing, http.StatusNotFound)
 		return
 	}
 	log.Printf("media file: %v", err)
-	switch {
-	case answeredAway(w, err):
-	case errors.Is(err, fs.ErrPermission):
-		http.Error(w, "forbidden", http.StatusForbidden)
-	default:
+	if !answeredAway(w, err) {
 		http.Error(w, "read failed", http.StatusInternalServerError)
 	}
 }

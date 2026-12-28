@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/zaentrum/chino-stream/internal/catalog"
 	"github.com/zaentrum/chino-stream/internal/storage"
 )
@@ -732,9 +734,79 @@ func TestForAClientThatLeftNoFileIsRead(t *testing.T) {
 	}
 }
 
+// A web player gives a segment up when no byte of it came and asks again. The
+// read under way goes on: a segment that takes longer than the player waits is
+// there for a later try.
+func TestASegmentAPlayerGaveUpIsThereWhenItAsksAgain(t *testing.T) {
+	const limit = 800 * time.Millisecond
+	captureLog(t)
+	l := stageLibrary(t)
+	other, _ := secondRoot(t)
+	roots := l.root + ":" + other
+	// an open and five reads of 1 MiB at most: 1.5 limits
+	writeFiles(t, map[string]string{filepath.Join(l.version(libNew), "hls", "v0", "seg-00002.m4s"): strings.Repeat("x", 5<<20-1)})
+	s := slowRoots(t, roots, limit, nil)
+	h := &HLSHandler{Catalog: catalog.New(l.katalog.srv.URL), Packages: l.packages, MediaRoot: roots}
+	url := "/api/play/" + libItem + "/v0/seg-00002.m4s"
+	if w := get(h, "/api/play/"+libItem+"/v0/playlist.m3u8"); w.Code != 200 {
+		t.Fatalf("%d %q", w.Code, w.Body)
+	}
+	s.set(func(path string, _ int) time.Duration {
+		if strings.HasSuffix(path, "seg-00002.m4s") {
+			return limit / 4
+		}
+		return 0
+	})
+	router := chi.NewRouter()
+	router.Route("/api/play/{itemId}", h.Routes)
+	for try := 1; try <= 3; try++ {
+		ctx, leave := context.WithCancel(context.Background())
+		patience := time.AfterFunc(limit, leave)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx))
+		gaveUp := !patience.Stop()
+		leave()
+		if !gaveUp {
+			if w.Code != 200 || w.Body.Len() != 5<<20-1 || s.calls("seg-00002.m4s") != 6 {
+				t.Errorf("try %d: %d, %d bytes, %d calls", try, w.Code, w.Body.Len(), s.calls("seg-00002.m4s"))
+			}
+			return
+		}
+		time.Sleep(limit / 10)
+	}
+	t.Error("not served in three tries")
+}
+
+// A segment removed between its stat and its read was there: with one media
+// root it is 500, never 404. A read that was given up stays 503.
+func TestASegmentRemovedBetweenStatAndReadIsNotCalledMissing(t *testing.T) {
+	captureLog(t)
+	l := stageLibrary(t)
+	seg := filepath.Join(l.version(libNew), "hls", "v0", "seg-00002.m4s")
+	NameRoots(l.root)
+	t.Cleanup(func() { storage.SetRoots(nil) })
+	var calls atomic.Int32
+	t.Cleanup(storage.SetBefore(func(path string) {
+		if strings.HasSuffix(path, "v0/seg-00002.m4s") && calls.Add(1) == 2 {
+			if err := os.Remove(seg); err != nil {
+				t.Error(err)
+			}
+		}
+	}))
+	h := &HLSHandler{Catalog: catalog.New(l.katalog.srv.URL), Packages: l.packages, MediaRoot: l.root}
+	w := get(h, "/api/play/"+libItem+"/v0/seg-00002.m4s")
+	if w.Code != 500 || w.Body.String() != "read failed\n" || w.Header().Get("Cache-Control") != "" || calls.Load() != 2 {
+		t.Errorf("%d %q cached %q after %d calls, want 500", w.Code, w.Body, w.Header().Get("Cache-Control"), calls.Load())
+	}
+	w = httptest.NewRecorder()
+	mediaError(w, readError{&os.PathError{Op: "read", Path: seg, Err: storage.ErrAway}}, "segment not found")
+	refusedAway(t, "a read given up", w)
+}
+
 // A file that is there and cannot be read is no missing one, with one media
-// root and with several: 403 without the right to it, 500 for any other error,
-// and nothing of the file's own headers is kept with the refusal.
+// root and with several: 500, without the right to it too (403 would say the
+// viewer may not play the title), and nothing of the file's own headers is kept
+// with the refusal. Where http.ServeFile answers, with one root, it says 403.
 func TestAFileThatCannotBeReadIsNotCalledMissing(t *testing.T) {
 	captureLog(t)
 	root := t.TempDir()
@@ -749,7 +821,7 @@ func TestAFileThatCannotBeReadIsNotCalledMissing(t *testing.T) {
 	for _, roots := range []string{root, root + ":" + other} {
 		NameRoots(roots)
 		t.Cleanup(func() { storage.SetRoots(nil) })
-		for name, want := range map[string]int{"closed.vtt": 403, "loop.vtt": 500, "none.vtt": 404} {
+		for name, status := range map[string]int{"closed.vtt": 500, "loop.vtt": 500, "none.vtt": 404} {
 			if name == "closed.vtt" && os.Geteuid() == 0 {
 				continue // root reads a file of mode 0
 			}
@@ -767,6 +839,10 @@ func TestAFileThatCannotBeReadIsNotCalledMissing(t *testing.T) {
 					serveMediaFile(w, r, file, st)
 				},
 			} {
+				want := status
+				if name == "closed.vtt" && how == "a file served as it is" && storage.Further() == 0 {
+					want = 403 // http.ServeFile's own answer
+				}
 				w := httptest.NewRecorder()
 				for _, h := range []string{"Cache-Control", "ETag", "Last-Modified"} {
 					w.Header().Set(h, "of the file")

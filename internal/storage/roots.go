@@ -269,6 +269,7 @@ type call struct {
 	since  time.Time // when it began what it waits for now
 	queued bool      // that is a slot
 	look   bool      // it only asks whether the root answers
+	began  time.Time // when it got its slot
 }
 
 func newCall(path string) *call { return &call{path: path, since: time.Now(), queued: true} }
@@ -301,6 +302,7 @@ func (r *root) take(ctx context.Context, c *call, wait time.Duration, patient bo
 		case r.slots <- struct{}{}:
 			r.mu.Lock()
 			c.queued, c.since = false, time.Now()
+			c.began = c.since
 			r.mu.Unlock()
 			return nil
 		case <-ctx.Done():
