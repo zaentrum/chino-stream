@@ -1092,6 +1092,9 @@ func infoTracks(tracks []TrackInfo, names []string) []map[string]any {
 		if t.Forced {
 			e["forced"] = true
 		}
+		if t.Aside {
+			e[asideKey] = true
+		}
 		if t.Channels != 0 {
 			e["channels"] = t.Channels
 		}

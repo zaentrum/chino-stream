@@ -156,6 +156,12 @@ type AudioRendition struct {
 	// "No dialogue", "English · Commentary").
 	Group string `json:"group,omitempty"`
 	Name  string `json:"name,omitempty"`
+	// What the package keeps of the source's flags: a manifest's marks of a
+	// commentary and of a track for the visually impaired, a record's
+	// purpose ("main", "commentary", "description").
+	Commentary     bool   `json:"commentary,omitempty"`
+	VisualImpaired bool   `json:"visualImpaired,omitempty"`
+	Purpose        string `json:"purpose,omitempty"`
 	// The source track it was made from: the packager's audio ordinal in a
 	// manifest (idx), the original's stream index in a library record
 	// (sourceStreamIndex). A 5.1 companion has its stereo rendition's.

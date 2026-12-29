@@ -79,7 +79,7 @@ func TestFromPackageRecord(t *testing.T) {
 		t.Errorf("video\n got %+v\nwant %+v", m.Renditions.Video, wantVideo)
 	}
 	wantAudio := AudioRendition{ID: "a0", Dir: "hls/a0", Codec: "mp4a.40.2", Language: "eng", Default: true,
-		Channels: 2, BitrateBps: 192439, Segments: 4, Group: "audio", Name: "English", SourceStreamIndex: intp(1)}
+		Channels: 2, BitrateBps: 192439, Segments: 4, Group: "audio", Name: "English", Purpose: "main", SourceStreamIndex: intp(1)}
 	if !reflect.DeepEqual(m.Renditions.Audio, []AudioRendition{wantAudio}) {
 		t.Errorf("audio\n got %+v\nwant %+v", m.Renditions.Audio, wantAudio)
 	}

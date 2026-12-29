@@ -1,25 +1,78 @@
 package play
 
+import (
+	"regexp"
+
+	"github.com/zaentrum/chino-stream/internal/pkgmanifest"
+)
+
 // The audio tracks in a title's original language, the one it was made in
 // (katalog-api's originalLanguage of the item): /play/info marks each with
 // "original". The catalog's word alone decides it: a source's own "original"
 // flag, which releases rarely set, is not read.
 
-// markOriginal sets "original": true on the tracks of /play/info's
-// audio_tracks that are in the language original, every one of them. A title
-// whose original language is not known, or names none (und; zxx, without
-// dialogue), marks nothing, and so does a track of no known language.
+// markOriginal sets "original": true on the plain tracks of /play/info's
+// audio_tracks that are in the language original, every one of them; where
+// none of that language is plain, on its commentaries and described tracks
+// (asideKey, which it takes off every track). A title whose original language
+// is not known, or names none (und; zxx, without dialogue), marks nothing,
+// and so does a track of no known language.
 func markOriginal(tracks []map[string]any, original string) {
 	made := spokenLanguage(original)
-	if made == "" {
-		return
-	}
+	var plain, aside []map[string]any
 	for _, t := range tracks {
-		if language, _ := t["language"].(string); spokenLanguage(language) == made {
-			t["original"] = true
+		isAside := t[asideKey] == true
+		delete(t, asideKey)
+		if language, _ := t["language"].(string); made == "" || spokenLanguage(language) != made {
+			continue
+		}
+		if isAside {
+			aside = append(aside, t)
+		} else {
+			plain = append(plain, t)
 		}
 	}
+	if len(plain) == 0 {
+		plain = aside
+	}
+	for _, t := range plain {
+		t["original"] = true
+	}
 }
+
+// asideKey marks, in a track of audio_tracks as it is made and until
+// markOriginal, a commentary or an audio description. No answer has it.
+const asideKey = "aside"
+
+// asideRendition reports a package's audio rendition that is a commentary or
+// an audio description: by what the package keeps of the file's flags (a
+// record's purpose, a manifest's commentary and visualImpaired), else by its
+// source's title or its name (asideByName).
+func asideRendition(a pkgmanifest.AudioRendition) bool {
+	return a.Commentary || a.VisualImpaired || a.Purpose == "commentary" || a.Purpose == "description" ||
+		asideByName(a.Title) || asideByName(a.Name)
+}
+
+// asideByName reports a track whose name says it is a commentary or an audio
+// description, by the words the packager reads a title with (libv2_records'
+// audio_purpose): "No commentary" is no commentary.
+func asideByName(name string) bool {
+	return commentaryWords.MatchString(noCommentary.ReplaceAllString(name, " ")) || descriptionWords.MatchString(name)
+}
+
+const commentaryWord = `(?:commentary|kommentar|commentaire|comentario|commento|commentaar)`
+
+var (
+	commentaryWords  = regexp.MustCompile(`(?i)` + commentaryWord)
+	descriptionWords = regexp.MustCompile(`(?i)audio description|descriptive (video|audio)|audiodeskription|audiodescription`)
+	// noCommentary is a commentary word taken back: right after a negation,
+	// or past articles and possessives alone ("without the director's
+	// commentary"), or a word that says it itself ("Kommentarlos").
+	noCommentary = regexp.MustCompile(`(?i)\b(?:no|without|w/o|ohne|keine?[nrs]?|sans|sin|senza|zonder|geen)[\s\-:]+` +
+		`(?:(?:the|any|a|an|audio|director(?:'|’)?s|des|del|di|van|de|der|die|das|le|la|el)[\s\-]+){0,3}` +
+		`(?:` + commentaryWord + `|comments?)|\bnon[\s\-]?` + commentaryWord +
+		`|kommentar[\s\-]?(?:los|frei)|commentary[\s\-]?free`)
+)
 
 // spokenLanguage is a track's or a title's language code in one spelling, to
 // compare two by: the ISO 639-2/T code of its primary subtag, for an ISO
