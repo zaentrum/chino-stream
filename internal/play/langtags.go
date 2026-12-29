@@ -15,7 +15,8 @@ import (
 // Taiwan)" (docs/chino, subtitles.md). A title that names a script or a
 // region of the track's language that its tag does not names the track so,
 // and /play/info tags it so ("pt-BR"; a master's LANGUAGE stays the file's
-// code): a code of the language ("PT-BR", "pt_BR", "zh-Hans", "ES-419"),
+// code, but for Croatian and Serbian: toldCode): a code of the
+// language ("PT-BR", "pt_BR", "zh-Hans", "ES-419"),
 // alone or in brackets ("Commentary (PT-BR)"), one of its regions' codes in
 // brackets ("Português (BR)", "Español (419)", "SDH (US)"), the region's or
 // the script's name in brackets ("Portuguese (Brazil)", "Chinese

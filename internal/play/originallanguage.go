@@ -47,12 +47,13 @@ func spokenLanguage(code string) string {
 }
 
 // iso6392Alias are the codes that name a language another code names: the ISO
-// 639-2/B codes that differ from their terminology form, and the single
-// languages counted as above.
+// 639-2/B codes that differ from their terminology form, the withdrawn codes
+// of Croatian and Serbian, and the single languages counted as above.
 var iso6392Alias = map[string]string{
 	"alb": "sqi", "arm": "hye", "baq": "eus", "bur": "mya", "chi": "zho", "cze": "ces", "dut": "nld",
 	"fre": "fra", "geo": "kat", "ger": "deu", "gre": "ell", "ice": "isl", "mac": "mkd", "mao": "mri",
 	"may": "msa", "per": "fas", "rum": "ron", "slo": "slk", "tib": "bod", "wel": "cym",
+	"scr": "hrv", "scc": "srp",
 	"cmn": "zho", "fil": "tgl", "nob": "nor", "nno": "nor",
 }
 

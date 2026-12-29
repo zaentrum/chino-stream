@@ -379,7 +379,7 @@ func onTheFlyCompanions(src *source, caps Caps) (companion []*pkgmanifest.AudioR
 // as packaged, its own name (else its language's " 5.1"), its channels and
 // bit rate (else 6 and surroundBitrate).
 func companionChoice(c pkgmanifest.AudioRendition, isDefault bool) audioChoice {
-	name := strings.TrimSpace(c.Name)
+	name := toldName(strings.TrimSpace(c.Name), c.Language)
 	if name == "" {
 		name = trackDisplayName(c.Language, c.Title) + " 5.1"
 	}

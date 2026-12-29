@@ -187,7 +187,7 @@ func (h *HLSHandler) ExtraMaster(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	// the body is built from the record too: its identity is the variant
 	servePlaylistCachedVariant(w, r, path, r.URL.RawQuery, retry, recordVariant(mf), func(body string) string {
-		return nameVariants(serveLadder(body, caps, q, twinsOf(mf)).body, originalRungs(mf))
+		return nameVariants(serveLadder(toldMaster(body), caps, q, twinsOf(mf)).body, originalRungs(mf))
 	})
 }
 
