@@ -191,6 +191,9 @@ type unionTrack struct {
 	id, lang, hlsLang, name, title, codec string
 	channels, src                         int
 	def                                   bool
+	// keeps is what else its record or manifest says of it ("purpose",
+	// "commentary", "visualImpaired").
+	keeps map[string]any
 }
 
 var commentaryFirst = struct{ stereo, surround []unionTrack }{
@@ -239,6 +242,9 @@ func writeUnionPackage(t *testing.T, dir string, record bool, stereo, surround [
 			e["visible"], e["purpose"], e["purposeFrom"] = true, "main", "assumed"
 		} else {
 			e["idx"] = a.src
+		}
+		for k, v := range a.keeps {
+			e[k] = v
 		}
 		files["hls/"+a.id+"/playlist.m3u8"] = playlist
 		return e

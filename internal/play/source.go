@@ -128,7 +128,7 @@ func packageProbe(mf *pkgmanifest.Manifest) Probe {
 			p.AudioCodec = "aac"
 		}
 		p.AudioTracks = append(p.AudioTracks, TrackInfo{Index: i, Codec: "aac", Language: normalizeLang(a.Language),
-			Title: a.Title, Default: a.Default, Channels: a.Channels})
+			Title: a.Title, Default: a.Default, Channels: a.Channels, Aside: asideRendition(a)})
 	}
 	for _, s := range mf.Subtitles {
 		n, ok := subtitleOrdinal(s)
@@ -316,6 +316,8 @@ type audioChoice struct {
 	channels  int
 	bitrate   int // bit/s
 	isDefault bool
+	// aside is a commentary or an audio description (markOriginal).
+	aside bool
 }
 
 // companion says whether c is a package's 5.1 companion, served as
@@ -385,7 +387,7 @@ func companionChoice(c pkgmanifest.AudioRendition, isDefault bool) audioChoice {
 	}
 	ch := audioChoice{uri: renditionID(c) + "/playlist.m3u8", rendition: renditionID(c), name: name,
 		language: normalizeLang(c.Language), tag: trackTag(normalizeLang(c.Language), c.Title), codec: c.Codec,
-		channels: c.Channels, bitrate: c.BitrateBps, isDefault: isDefault}
+		channels: c.Channels, bitrate: c.BitrateBps, isDefault: isDefault, aside: asideRendition(c)}
 	if ch.channels == 0 {
 		ch.channels = 6
 	}
@@ -403,7 +405,7 @@ func stereoChoice(t TrackInfo, name string, isDefault bool) audioChoice {
 	}
 	return audioChoice{uri: fmt.Sprintf("audio/%d/index.m3u8", t.Index), rendition: fmt.Sprintf("audio/%d", t.Index),
 		name: name, language: lang, tag: trackTag(lang, t.Title), codec: "mp4a.40.2", channels: 2, bitrate: windowAudioBitrateBps,
-		isDefault: isDefault}
+		isDefault: isDefault, aside: t.Aside}
 }
 
 // uniqueChoiceNames makes the names of choices unique (uniqueNames).
@@ -516,6 +518,9 @@ func onTheFlyInfoTracks(choices []audioChoice) []map[string]any {
 			"channels": c.channels, "group": onTheFlyAudioGroup, "rendition": c.rendition}
 		if c.isDefault {
 			e["default"] = true
+		}
+		if c.aside {
+			e[asideKey] = true
 		}
 		out = append(out, e)
 	}

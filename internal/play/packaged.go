@@ -1688,7 +1688,7 @@ func packagedAudioTracks(renditions []pkgmanifest.AudioRendition) []map[string]a
 	names = uniqueNames(uniqueRenamed(names, renamed))
 	out := make([]map[string]any, 0, len(renditions))
 	for i, a := range renditions {
-		out = append(out, map[string]any{
+		e := map[string]any{
 			"index":    i,
 			"codec":    a.Codec, // always mp4a in packaged mode
 			"language": trackTag(a.Language, a.Title),
@@ -1696,7 +1696,11 @@ func packagedAudioTracks(renditions []pkgmanifest.AudioRendition) []map[string]a
 			"title":    names[i],
 			"default":  a.Default,
 			"channels": a.Channels, // always 2 in packaged mode
-		})
+		}
+		if asideRendition(a) {
+			e[asideKey] = true
+		}
+		out = append(out, e)
 	}
 	return out
 }
@@ -1747,7 +1751,7 @@ func unionAudioTracks(served, packaged string, mf *pkgmanifest.Manifest) []map[s
 		if language == "" {
 			language = md.language
 		}
-		out = append(out, map[string]any{
+		e := map[string]any{
 			"index":     len(out),
 			"codec":     a.Codec,
 			"language":  language,
@@ -1757,7 +1761,11 @@ func unionAudioTracks(served, packaged string, mf *pkgmanifest.Manifest) []map[s
 			"channels":  channels,
 			"group":     group,
 			"rendition": md.rend,
-		})
+		}
+		if asideRendition(a) {
+			e[asideKey] = true
+		}
+		out = append(out, e)
 	}
 	return out
 }

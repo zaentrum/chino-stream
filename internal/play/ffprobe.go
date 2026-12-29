@@ -232,6 +232,9 @@ type TrackInfo struct {
 	// Profile is ffprobe's profile of an audio stream ("LC", "HE-AAC",
 	// "Dolby Digital Plus + Dolby Atmos"), "" when it names none.
 	Profile string `json:"-"`
+	// Aside is an audio track that is a commentary or an audio
+	// description (markOriginal).
+	Aside bool `json:"-"`
 }
 
 type Probe struct {
@@ -466,9 +469,12 @@ func RunFFprobe(ctx context.Context, ffprobeBin, path string) (Probe, error) {
 				Title    string `json:"title"`
 			} `json:"tags"`
 			Disposition struct {
-				Default     int `json:"default"`
-				Forced      int `json:"forced"`
-				AttachedPic int `json:"attached_pic"`
+				Default        int `json:"default"`
+				Forced         int `json:"forced"`
+				AttachedPic    int `json:"attached_pic"`
+				Comment        int `json:"comment"`
+				VisualImpaired int `json:"visual_impaired"`
+				Descriptions   int `json:"descriptions"`
 			} `json:"disposition"`
 		} `json:"streams"`
 		Format struct {
@@ -519,6 +525,8 @@ func RunFFprobe(ctx context.Context, ffprobeBin, path string) (Probe, error) {
 				Forced:   s.Disposition.Forced == 1,
 				Channels: s.Channels,
 				Profile:  s.Profile,
+				Aside: s.Disposition.Comment == 1 || s.Disposition.VisualImpaired == 1 ||
+					s.Disposition.Descriptions == 1 || asideByName(s.Tags.Title),
 			})
 			audioIdx++
 		case "subtitle":
