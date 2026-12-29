@@ -366,7 +366,7 @@ func (h *HLSHandler) servePackagedMaster(w http.ResponseWriter, r *http.Request,
 		if videoRange != nil {
 			body = videoRange(body)
 		}
-		return nameVariants(serveLadder(body, caps, q, twinsOf(mf)).body, originalRungs(mf))
+		return nameVariants(serveLadder(toldMaster(body), caps, q, twinsOf(mf)).body, originalRungs(mf))
 	})
 	if served == nil {
 		return
@@ -1676,13 +1676,16 @@ func writePackagedInfo(w http.ResponseWriter, r *http.Request, p *pkgDir, mf *pk
 // title names where the manifest's code names none (trackTag: "pt-BR" for
 // "por" titled "PT-BR").
 func packagedAudioTracks(renditions []pkgmanifest.AudioRendition) []map[string]any {
-	names := make([]string, len(renditions))
+	names, renamed := make([]string, len(renditions)), make([]bool, len(renditions))
 	for i, a := range renditions {
-		if names[i] = strings.TrimSpace(a.Name); names[i] == "" {
+		stored := strings.TrimSpace(a.Name)
+		names[i] = toldName(stored, a.Language)
+		renamed[i] = names[i] != stored
+		if names[i] == "" {
 			names[i] = trackDisplayName(a.Language, a.Title)
 		}
 	}
-	names = uniqueNames(names)
+	names = uniqueNames(uniqueRenamed(names, renamed))
 	out := make([]map[string]any, 0, len(renditions))
 	for i, a := range renditions {
 		out = append(out, map[string]any{
@@ -1731,7 +1734,7 @@ func unionAudioTracks(served, packaged string, mf *pkgmanifest.Manifest) []map[s
 		a, attrs := byID[md.rend], hlsAttributes(m.lines[md.line])
 		name := strings.TrimSpace(attrs["NAME"])
 		if name == "" {
-			name = strings.TrimSpace(a.Name)
+			name = toldName(strings.TrimSpace(a.Name), a.Language)
 		}
 		if name == "" {
 			name = trackDisplayName(a.Language, a.Title)
@@ -1862,8 +1865,17 @@ func codecName(codec string) string {
 // names where the manifest's code names none (trackTag).
 func packagedSubtitleTracks(subs []pkgmanifest.Subtitle) []map[string]any {
 	out := make([]map[string]any, 0, len(subs))
+	// The names of those the master lists (with an HLS rendition), to
+	// number a renamed one there as toldMaster does.
+	var listed []int
+	var names []string
+	var renamed []bool
 	for _, s := range subs {
-		name := strings.TrimSpace(s.Name)
+		stored := strings.TrimSpace(s.Name)
+		name := toldName(stored, s.Language)
+		if s.HLS != "" {
+			listed, names, renamed = append(listed, len(out)), append(names, name), append(renamed, name != stored)
+		}
 		if name == "" {
 			name = subtitleDisplayName(s.Language, s.Title, s.Forced)
 		}
@@ -1882,15 +1894,59 @@ func packagedSubtitleTracks(subs []pkgmanifest.Subtitle) []map[string]any {
 		}
 		out = append(out, e)
 	}
+	for i, name := range uniqueRenamed(names, renamed) {
+		if name != names[i] {
+			out[listed[i]]["name"], out[listed[i]]["title"] = name, name
+		}
+	}
 	return out
 }
 
-// readPackagedMaster is the package's hls/master.m3u8 as packaged, through
-// packagedCache.
+// readPackagedMaster is the package's hls/master.m3u8, through packagedCache,
+// its renditions as they are served (toldMaster).
 func readPackagedMaster(ctx context.Context, p *pkgDir) (string, error) {
 	e, _, err := packagedNow(ctx, p.path("hls", "master.m3u8"))
 	if err != nil {
 		return "", err
 	}
-	return string(e.bytes), nil
+	return toldMaster(string(e.bytes)), nil
+}
+
+// toldMaster is a package's master with the LANGUAGE and the NAME of its
+// Croatian and Serbian renditions as they are served (toldCode, toldName),
+// so that the package need not be written again. A name changed so that reads
+// as another in its group is numbered (uniqueRenamed).
+func toldMaster(body string) string {
+	lines := strings.Split(body, "\n")
+	groups := map[string][]int{} // "TYPE/group" → its EXT-X-MEDIA lines
+	renamed := map[int]bool{}
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "#EXT-X-MEDIA:") {
+			continue
+		}
+		a := hlsAttributes(line)
+		group := a["TYPE"] + "/" + a["GROUP-ID"]
+		groups[group] = append(groups[group], i)
+		language := a["LANGUAGE"]
+		if !toldByTwoLetters(language) {
+			continue
+		}
+		lines[i] = setHLSAttribute(line, "LANGUAGE", toldCode(language))
+		if name := toldName(a["NAME"], language); name != a["NAME"] {
+			lines[i] = setHLSAttribute(lines[i], "NAME", name)
+			renamed[i] = true
+		}
+	}
+	for _, group := range groups {
+		names, changed := make([]string, len(group)), make([]bool, len(group))
+		for n, i := range group {
+			names[n], changed[n] = hlsAttributes(lines[i])["NAME"], renamed[i]
+		}
+		for n, name := range uniqueRenamed(names, changed) {
+			if name != names[n] {
+				lines[group[n]] = setHLSAttribute(lines[group[n]], "NAME", name)
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }

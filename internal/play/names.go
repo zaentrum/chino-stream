@@ -3,6 +3,7 @@ package play
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -71,7 +72,75 @@ func trackDisplayName(language, title string) string {
 // "pt-BR" for a "por" track titled "PT-BR" or "Português (BR)", "zh-Hans"
 // for a "chi" one titled "简体中文" - as its name says them (trackDisplayName).
 func trackTag(language, title string) string {
-	return readTitle(title, language).tag(language)
+	return toldCode(readTitle(title, language).tag(language))
+}
+
+// toldCode is the code a track's language is given out with: a Croatian or a
+// Serbian one by its ISO 639-1 code, its script and region kept ("hr" for
+// "scr" and "hrv", "sr-Latn" for "scc-Latn"), any other as it is.
+func toldCode(code string) string {
+	if !toldByTwoLetters(code) {
+		return code
+	}
+	return parseTag(code).String()
+}
+
+// toldByTwoLetters reports a code of Croatian or of Serbian.
+func toldByTwoLetters(code string) bool {
+	name := languageNames[primarySubtag(code)]
+	return name == "Croatian" || name == "Serbian"
+}
+
+// toldName is the name a package gives a track of language, where the
+// packager, with no name for a code of Croatian or Serbian, wrote the code
+// itself: the language's name in its place ("scr (forced)" is "Croatian
+// (forced)"), and of a title it kept beside the code what it says besides
+// the language ("scr · Croatian" is "Croatian"). Any other name is as it is.
+func toldName(name, language string) string {
+	head, rest, more := strings.Cut(name, " ")
+	if !toldByTwoLetters(language) || !sameLanguage(head, language) {
+		return name
+	}
+	if more {
+		rest = " " + rest
+	}
+	layout := leadingLayout.FindString(rest)
+	rest = rest[len(layout):]
+	suffix := nameSuffix.FindString(rest)
+	title, titled := strings.CutPrefix(strings.TrimSuffix(rest, suffix), " · ")
+	if !titled {
+		return langDisplay(language) + layout + rest
+	}
+	said := readTitle(title, language)
+	told := langDisplay(said.tag(language)) + layout
+	if said.words != "" {
+		told += " · " + said.words
+	}
+	return told + suffix
+}
+
+// uniqueRenamed are names, those renamed here (toldName) numbered where
+// they read as another: a name that was not renamed stays as it is.
+func uniqueRenamed(names []string, renamed []bool) []string {
+	out := slices.Clone(names)
+	used := make(map[string]bool, len(names))
+	for i, name := range names {
+		if !renamed[i] {
+			used[name] = true
+		}
+	}
+	for i, name := range names {
+		if !renamed[i] {
+			continue
+		}
+		base := nameNumber.ReplaceAllString(name, "")
+		for n := 2; used[name]; n++ {
+			name = fmt.Sprintf("%s (%d)", base, n)
+		}
+		used[name] = true
+		out[i] = name
+	}
+	return out
 }
 
 // subtitleDisplayName is a subtitle track's name: trackDisplayName, and
@@ -86,6 +155,14 @@ func subtitleDisplayName(language, title string, forced bool) string {
 }
 
 var (
+	// leadingLayout is a channel layout between a name's language and its
+	// title's words ("scr 5.1 · Commentary").
+	leadingLayout = regexp.MustCompile(`^ [1-9]\.[0-2]\b`)
+	// nameSuffix is what a name may end with after its title's words: that
+	// it is forced, its layout, its number.
+	nameSuffix = regexp.MustCompile(`(?i)( \(forced\)| [1-9]\.[0-2]| \(\d+\))*$`)
+	// nameNumber is the number of a name that read as another.
+	nameNumber = regexp.MustCompile(` \(\d+\)$`)
 	// formatWords mark a title that describes the source's audio format -
 	// a codec, a bitrate, a sample rate or depth ("AC3 5.1 @ 640 Kbps",
 	// "DTS-HD MA 5.1"). Its words say nothing of the track but the script
@@ -215,7 +292,8 @@ func primarySubtag(code string) string {
 }
 
 // languageNames are the English names of the languages a library carries,
-// by ISO 639-2/T, 639-2/B and 639-1 code.
+// by ISO 639-2/T, 639-2/B and 639-1 code, and the withdrawn codes of
+// Croatian (scr) and Serbian (scc) that older tools tag.
 var languageNames = map[string]string{
 	"eng": "English", "en": "English",
 	"deu": "German", "ger": "German", "de": "German",
@@ -245,6 +323,8 @@ var languageNames = map[string]string{
 	"vie": "Vietnamese", "vi": "Vietnamese",
 	"ukr": "Ukrainian", "uk": "Ukrainian",
 	"gsw": "Swiss German",
+	"hrv": "Croatian", "scr": "Croatian", "hr": "Croatian",
+	"srp": "Serbian", "scc": "Serbian", "sr": "Serbian",
 }
 
 // endonyms are what a language is called in that language, where a source's
@@ -257,7 +337,7 @@ var endonyms = map[string]string{
 	"Italian": "Italiano", "Japanese": "日本語", "Korean": "한국어", "Norwegian": "Norsk",
 	"Polish": "Polski", "Portuguese": "Português", "Romanian": "Română", "Russian": "Русский",
 	"Spanish": "Español", "Swedish": "Svenska", "Thai": "ไทย", "Turkish": "Türkçe",
-	"Ukrainian": "Українська", "Vietnamese": "Tiếng Việt",
+	"Ukrainian": "Українська", "Vietnamese": "Tiếng Việt", "Croatian": "Hrvatski", "Serbian": "Српски",
 }
 
 // langDisplay names a language code in English ("eng", "en": "English"),

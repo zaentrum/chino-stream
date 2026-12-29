@@ -606,5 +606,6 @@ func normalizeLang(s string) string {
 	case "nl":
 		return "nld"
 	}
-	return s
+	// Croatian and Serbian are the other way round: "hr", "sr".
+	return toldCode(s)
 }

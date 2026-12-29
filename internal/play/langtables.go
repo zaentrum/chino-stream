@@ -97,7 +97,7 @@ var scriptNames = map[string]string{
 // chino-web reads it.
 var usualScripts = map[string]string{
 	"ar": "Arab", "cs": "Latn", "da": "Latn", "de": "Latn", "el": "Grek", "en": "Latn", "es": "Latn",
-	"fi": "Latn", "fr": "Latn", "gsw": "Latn", "he": "Hebr", "hi": "Deva", "hu": "Latn", "it": "Latn",
+	"fi": "Latn", "fr": "Latn", "gsw": "Latn", "he": "Hebr", "hi": "Deva", "hr": "Latn", "hu": "Latn", "it": "Latn",
 	"ja": "Jpan", "ko": "Kore", "nl": "Latn", "no": "Latn", "pl": "Latn", "pt": "Latn", "ro": "Latn",
 	"ru": "Cyrl", "sv": "Latn", "th": "Thai", "tr": "Latn", "uk": "Cyrl", "vi": "Latn",
 }
