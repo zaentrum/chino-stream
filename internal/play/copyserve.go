@@ -485,7 +485,9 @@ func (h *HLSHandler) copyRequest(w http.ResponseWriter, r *http.Request) (*sourc
 		storageAway(w)
 		return nil, nil, false
 	case ix == nil || state != indexReady && c == "":
-		http.Error(w, "no stream copy of this file: "+why, http.StatusNotFound)
+		// why may name the file.
+		log.Printf("no stream copy for %s: %s", src.key, why)
+		http.Error(w, codeNotFound, http.StatusNotFound)
 		return nil, nil, false
 	case c != "" && c != h.copyFingerprintOf(src, ix):
 		http.Error(w, "the file changed since the session began", http.StatusNotFound)

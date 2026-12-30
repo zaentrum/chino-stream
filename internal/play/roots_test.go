@@ -154,9 +154,9 @@ func TestLC4AnOriginalIsOpenedUnderEachRoot(t *testing.T) {
 	}
 }
 
-// /play/info names a linked original as the catalog does, whichever file of
-// another root its link leads to.
-func TestLC4InfoNamesAnOriginalAsTheCatalogDoes(t *testing.T) {
+// /play/info answers for a linked original whichever file of another root its
+// link leads to, and names neither (#31).
+func TestLC4InfoOfALinkedOriginalNamesNoFile(t *testing.T) {
 	at, link := volumes(t)
 	link("vol/arch/A Film (2001).mkv", at("katalog/media/film.mkv"))
 	h := &Handler{Catalog: fakeKatalog(t, at("vol/arch/A Film (2001).mkv")), MediaRoot: at("katalog") + ":" + at("vol/arch"),
@@ -165,9 +165,8 @@ func TestLC4InfoNamesAnOriginalAsTheCatalogDoes(t *testing.T) {
 	r.Get("/api/play/{itemId}/info", h.Info)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/play/i1/info", nil))
-	var body struct{ Filename string }
-	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.Filename != "A Film (2001).mkv" {
-		t.Errorf("%d: filename %q, %v", w.Code, body.Filename, err)
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "film") || strings.Contains(w.Body.String(), "Film") {
+		t.Errorf("%d: %q", w.Code, w.Body)
 	}
 }
 

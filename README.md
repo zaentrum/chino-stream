@@ -300,6 +300,21 @@ ffmpeg run; each segment is served as soon as it is finished, so the first
 segment of a window comes within about a second — not when the window is
 done. A window nobody asks for any more for 20 s is given up.
 
+## What an answer leaves out
+
+No answer to a player names a file, a path or the address of a service.
+`/info` has no file name, and its subtitle tracks no path. A failure answers
+its status and one line, and the cause, with what was asked, goes to the log:
+
+| Line | When |
+|------|------|
+| `storage-away` | 503: the file's storage does not answer ([below](#a-storage-that-is-away)) |
+| `not-found` | 404: katalog-api has no such subtitle, font or original, or there is no stream copy of the original |
+| `try-again` | 500 or 502: katalog-api could not be asked, or its answer not read |
+| `invalid token` | 401: a bearer that does not verify, also where the keys cannot be fetched |
+
+Other refusals say in fixed words what was wrong with the request or the file.
+
 ## A storage that is away
 
 With one media root none of this applies: its files are read as they come,
@@ -369,7 +384,7 @@ used as they are. Each answer says for itself.
 - A volume that is not mounted here, or whose storage is away, answers 503
   `storage-away`; the log names the volume. A name that cannot be read is
   refused as a path outside the roots is. No answer to a player names a volume,
-  a path or a file.
+  a path or a file ([below](#what-an-answer-leaves-out)).
 - A named original or subtitle is looked at once, and again only when another
   file is there; a library version's folder until it is found complete, and a
   package folder from before the library at most once in 5 minutes.
@@ -995,9 +1010,7 @@ GET /api/play/{itemId}/extras/{extraId}/audio/{n}/index.m3u8, init.mp4, {n}.m4s
 - `/info` is a packaged title's `/info` of the extra's package, by the same
   `caps` and `q` - or, for a client that decodes none of its rungs, the
   on-the-fly master's, as a title's on the fly from its package - with the
-  extra's own `pictureArea` (katalog-api's answer for the extra). An extra
-  in the library has no title on the storage: its `filename` is empty,
-  never its title's name.
+  extra's own `pictureArea` (katalog-api's answer for the extra).
 - An extra is no item: it is not among the packaged ids nor in the Zap pool,
   it has no `/prewarm` or trickplay, and `/api/play/{extraId}/…` finds no
   package of it.

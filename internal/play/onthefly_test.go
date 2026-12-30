@@ -139,7 +139,7 @@ func TestATitleWithoutItsOriginalPlaysOnTheFlyFromItsPackage(t *testing.T) {
 		t.Fatalf("info: %d %q", w.Code, w.Body)
 	}
 	if info["mode"] != "transcode" || info["reason"] != "The video is converted to H.264 and the audio to stereo AAC, because this device does not play HEVC." ||
-		info["video_codec"] != "hevc" || info["filename"] != "Clip (Remastered)" || info["default_quality"] != "high" ||
+		info["video_codec"] != "hevc" || info["filename"] != nil || info["default_quality"] != "high" ||
 		len(info["qualities"].([]any)) != 3 || len(info["audio_tracks"].([]any)) != 2 {
 		t.Errorf("info %v", info)
 	}
