@@ -7,6 +7,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -104,7 +105,9 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 		}
 		idt, err := v.v.Verify(r.Context(), token)
 		if err != nil {
-			http.Error(w, "invalid token: "+err.Error(), http.StatusUnauthorized)
+			// err may name the address the keys are asked at.
+			log.Printf("invalid token: %v", err)
+			http.Error(w, "invalid token", http.StatusUnauthorized)
 			return
 		}
 		if v.audience != "" && !hasAudience(idt, v.audience) {

@@ -88,7 +88,7 @@ func packagedError(w http.ResponseWriter, err error) {
 		http.Error(w, "read failed", http.StatusInternalServerError)
 		return
 	}
-	http.Error(w, "catalog unavailable", http.StatusBadGateway)
+	http.Error(w, codeTryAgain, http.StatusBadGateway)
 }
 
 // packagedPlayableBy reports whether at least one packaged video
@@ -1640,19 +1640,7 @@ func writePackagedInfo(w http.ResponseWriter, r *http.Request, p *pkgDir, mf *pk
 		}
 	}
 	markOriginal(audioTracks, original)
-	// v2 manifests put the title at the top level; v1 manifests had
-	// only Source.Path. Prefer Title when present; fall back to the
-	// source-path basename for legacy packages. A library version's
-	// record names no title: the item's records do.
-	filename := mf.Title
-	if filename == "" && mf.Source != nil {
-		filename = filepath.Base(mf.Source.Path)
-	}
-	if filename == "" && p.library() {
-		filename, _ = libraryTitle(p.dir)
-	}
 	info := map[string]any{
-		"filename":        filename,
 		"container":       "cmaf",
 		"video_codec":     video.Codec,
 		"audio_codec":     audioCodec,
@@ -1913,7 +1901,7 @@ func packagedSubtitleTracks(subs []pkgmanifest.Subtitle) []map[string]any {
 		if name == "" {
 			name = subtitleDisplayName(s.Language, s.Title, s.Forced)
 		}
-		e := map[string]any{"id": s.ID, "path": s.Path, "language": trackTag(s.Language, s.Title), "name": name, "title": name, "format": s.Format}
+		e := map[string]any{"id": s.ID, "language": trackTag(s.Language, s.Title), "name": name, "title": name, "format": s.Format}
 		if s.Default {
 			e["default"] = true
 		}

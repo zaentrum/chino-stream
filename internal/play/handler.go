@@ -101,6 +101,25 @@ func heldElsewhere(w http.ResponseWriter, r *http.Request, itemID string) bool {
 	return true
 }
 
+// The codes an answer says of a failed lookup, for an app to act on, beside
+// storage-away (away.go).
+const (
+	codeNotFound = "not-found"
+	codeTryAgain = "try-again"
+)
+
+// catalogFailed answers a request whose lookup of what at katalog-api failed
+// with err: 404 codeNotFound where it has none, else status and codeTryAgain.
+// err names the address asked, so it goes to the log only.
+func catalogFailed(w http.ResponseWriter, err error, what string, status int) {
+	if errors.Is(err, catalog.ErrNotFound) {
+		http.Error(w, codeNotFound, http.StatusNotFound)
+		return
+	}
+	log.Printf("catalog: %s: %v", what, err)
+	http.Error(w, codeTryAgain, status)
+}
+
 // sidecarSubtitleMIME maps the catalog's `format` column to the wire
 // MIME the clients consume. Bitmap formats keep their native
 // container (PGS .sup, VobSub .idx/.sub, DVB .dvb) and the renderer
@@ -144,11 +163,7 @@ func (h *Handler) SidecarSubtitle(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := h.Catalog.SubtitleAssetByID(r.Context(), subID, bearerFrom(r))
 	if err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			http.Error(w, "unknown subtitle id", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "catalog: "+err.Error(), http.StatusBadGateway)
+		catalogFailed(w, err, "subtitle "+subID, http.StatusBadGateway)
 		return
 	}
 	if heldElsewhere(w, r, a.ItemID) {
@@ -235,11 +250,7 @@ func (h *Handler) StyledSubtitle(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := h.Catalog.SubtitleAssetByID(r.Context(), subID, bearerFrom(r))
 	if err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			http.Error(w, "unknown subtitle id", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "catalog: "+err.Error(), http.StatusBadGateway)
+		catalogFailed(w, err, "subtitle "+subID, http.StatusBadGateway)
 		return
 	}
 	if heldElsewhere(w, r, a.ItemID) {
@@ -286,11 +297,7 @@ func (h *Handler) Font(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := h.Catalog.FontAssetByID(r.Context(), fontID, bearerFrom(r))
 	if err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			http.Error(w, "unknown font id", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "catalog: "+err.Error(), http.StatusBadGateway)
+		catalogFailed(w, err, "font "+fontID, http.StatusBadGateway)
 		return
 	}
 	if heldElsewhere(w, r, a.ItemID) {
@@ -320,7 +327,7 @@ func (h *Handler) servePackageFile(w http.ResponseWriter, r *http.Request, itemI
 		mediaError(w, err, "file missing")
 		return
 	case err != nil:
-		http.Error(w, "catalog: "+err.Error(), http.StatusBadGateway)
+		catalogFailed(w, err, "package of "+itemID, http.StatusBadGateway)
 		return
 	}
 	st, err := storage.Stat(r.Context(), real)
@@ -512,14 +519,10 @@ func (h *Handler) EmbeddedSubtitle(w http.ResponseWriter, r *http.Request) {
 	}
 	asset, err := h.Catalog.PrimaryAsset(r.Context(), itemID, bearerFrom(r))
 	if err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			if h.noOriginal(w, r, itemID, fromPackage) {
-				return
-			}
-			http.Error(w, "no playback asset for item", http.StatusNotFound)
+		if errors.Is(err, catalog.ErrNotFound) && h.noOriginal(w, r, itemID, fromPackage) {
 			return
 		}
-		http.Error(w, "db: "+err.Error(), http.StatusInternalServerError)
+		catalogFailed(w, err, "original of "+itemID, http.StatusInternalServerError)
 		return
 	}
 	clean, ok, err := originalUnder(h.MediaRoot, asset.Path, asset.File)
@@ -925,14 +928,10 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	}
 	asset, err := h.Catalog.PrimaryAsset(r.Context(), itemID, bearerFrom(r))
 	if err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			if h.noOriginal(w, r, itemID, fromPackage) {
-				return
-			}
-			http.Error(w, "no playback asset for item", http.StatusNotFound)
+		if errors.Is(err, catalog.ErrNotFound) && h.noOriginal(w, r, itemID, fromPackage) {
 			return
 		}
-		http.Error(w, "db: "+err.Error(), http.StatusInternalServerError)
+		catalogFailed(w, err, "original of "+itemID, http.StatusInternalServerError)
 		return
 	}
 	path := asset.Path
@@ -988,21 +987,17 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	if folders {
 		named = onTheFlyFolders(&probe, plan, infoCaps)
 	}
-	planner.writeSourceInfo(w, filepath.Base(filepath.Clean(path)), &probe, plan.mode, plan.reason, nil, named, infoCaps.MaxVideoHeight(), highOriginal, area, original)
+	planner.writeSourceInfo(w, &probe, plan.mode, plan.reason, nil, named, infoCaps.MaxVideoHeight(), highOriginal, area, original)
 }
 
 // writePackageSourceInfo answers /play/info for the package src played on
 // the fly, an item's or an extra's, for a client with caps: the plan of the
-// master it is served (planOnTheFly, the request's q), the package's title,
-// its audio tracks as that master serves them, and pictureArea of
-// katalog-api's area for the frame transcoded, the package's top rendition.
+// master it is served (planOnTheFly, the request's q), its audio tracks as
+// that master serves them, and pictureArea of katalog-api's area for the frame
+// transcoded, the package's top rendition.
 // With folders each track says the folder that master names it by.
 func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Request, src *source, caps Caps, area *catalog.PictureArea, original string, folders bool) {
 	plan := h.planOnTheFly(r.Context(), src, caps, r.URL.Query().Get("q"))
-	title := src.mf.Title
-	if title == "" && src.pkg.library() {
-		title, _ = libraryTitle(src.pkg.dir)
-	}
 	// A client that decodes the package's 5.1 companions is served them with
 	// the stereo tracks (onTheFlyUnion): listed so. A native player gets them
 	// as a second group of the same tracks (onTheFlyMirror): its tracks as
@@ -1024,7 +1019,7 @@ func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Reque
 	if folders && onTheFlyUnion(src, caps) == nil {
 		named = onTheFlyFolders(src.probe, plan, caps)
 	}
-	h.writeSourceInfo(w, title, src.probe, plan.mode, plan.reason, audio, named, caps.MaxVideoHeight(), false, area, original)
+	h.writeSourceInfo(w, src.probe, plan.mode, plan.reason, audio, named, caps.MaxVideoHeight(), false, area, original)
 }
 
 // onTheFlyFolders are the folders the on-the-fly master of the plan names the
@@ -1050,8 +1045,8 @@ func onTheFlyFolders(p *Probe, plan onTheFlyPlan, caps Caps) []string {
 	return out
 }
 
-// writeSourceInfo answers /play/info for an on-the-fly source: its file
-// name (a package's title), its probe, the mode and why. audio, when set,
+// writeSourceInfo answers /play/info for an on-the-fly source: its probe, the
+// mode and why. audio, when set,
 // lists the audio tracks the client is served instead of the probe's
 // (onTheFlyInfoTracks), audio_codec the one it starts on. folders are the
 // audio tracks' "rendition" (onTheFlyFolders), none when nil. maxHeight is the
@@ -1065,7 +1060,7 @@ func onTheFlyFolders(p *Probe, plan onTheFlyPlan, caps Caps) []string {
 // is katalog-api's picture area (area) as fractions of the source's frame,
 // whose shape every rung keeps (infoPictureArea). original is the language
 // the title was made in: its audio tracks are marked (markOriginal).
-func (h *HLSHandler) writeSourceInfo(w http.ResponseWriter, filename string, probe *Probe, mode, reason string, audio []map[string]any, folders []string, maxHeight int, highOriginal bool, area *catalog.PictureArea, original string) {
+func (h *HLSHandler) writeSourceInfo(w http.ResponseWriter, probe *Probe, mode, reason string, audio []map[string]any, folders []string, maxHeight int, highOriginal bool, area *catalog.PictureArea, original string) {
 	// Surface the available quality rungs so the client can render a
 	// picker, each named by the frame it encodes for this source and
 	// client (onTheFlyQualities), as its master names its variant.
@@ -1095,7 +1090,6 @@ func (h *HLSHandler) writeSourceInfo(w http.ResponseWriter, filename string, pro
 	}
 	markOriginal(audio, original)
 	info := map[string]any{
-		"filename":        filename,
 		"container":       probe.Container,
 		"video_codec":     probe.VideoCodec,
 		"audio_codec":     audioCodec,

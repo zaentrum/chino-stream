@@ -89,9 +89,6 @@ func TestAPackagesCroatianAndSerbianTracksAreToldByTheCodesInUse(t *testing.T) {
 	if got, want := told(t, subs), []string{"hr Croatian (2)", "sr Serbian", "hr Croatian", "sr Serbian (forced)"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("subtitles %q, want %q", got, want)
 	}
-	if got := subs[0]["path"]; got != "subs/sub0.scr.vtt" {
-		t.Errorf("path %v", got)
-	}
 
 	h := &HLSHandler{Packages: ph.Packages}
 	w := get(h, "/api/play/"+unionItem+"/master.m3u8?caps=avc,hvc,aac")

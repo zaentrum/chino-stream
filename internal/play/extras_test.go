@@ -322,8 +322,8 @@ func TestAnExtrasInfoIsItsPackagesAsItsMasterServesIt(t *testing.T) {
 		if got := names(t, info.AudioTracks); !reflect.DeepEqual(got, []string{"English"}) {
 			t.Errorf("%s: audio tracks %v", tc.name, got)
 		}
-		if string(raw["filename"]) != `"Trailer"` || string(raw["pictureArea"]) != letterboxInfo {
-			t.Errorf("%s: filename %s, pictureArea %s, want \"Trailer\", %s", tc.name, raw["filename"], raw["pictureArea"], letterboxInfo)
+		if raw["filename"] != nil || string(raw["pictureArea"]) != letterboxInfo {
+			t.Errorf("%s: filename %s, pictureArea %s, want none, %s", tc.name, raw["filename"], raw["pictureArea"], letterboxInfo)
 		}
 	}
 	if w := get(h, extraURL(pkgLadder, extraTrailer, "info?caps=avc,aac")); w.Code != http.StatusNotFound {
@@ -353,13 +353,13 @@ func TestAnExtrasInfoIsItsPackagesAsItsMasterServesIt(t *testing.T) {
 		t.Errorf("an unreadable record: %+v, pictureArea %s", info, raw["pictureArea"])
 	}
 
-	// In the library: no title of its own on the storage, never its title's.
+	// In the library: no name either.
 	l := stageLibrary(t)
 	l.katalog.setExtra(catalog.ExtraPlayback{ExtraID: libExtra, ItemID: libItem, Dir: filepath.Join(l.item, "extras", libExtra),
 		Record: "package.json", PictureArea: area})
 	h = &HLSHandler{Packages: l.packages}
 	for _, query := range []string{"?caps=avc,aac", "?caps=hvc,aac"} {
-		if info, raw := extraInfo(t, h, libItem, libExtra, query); string(raw["filename"]) != `""` ||
+		if info, raw := extraInfo(t, h, libItem, libExtra, query); raw["filename"] != nil ||
 			string(raw["pictureArea"]) != letterboxInfo || info.Width != 1280 {
 			t.Errorf("a library extra%s: filename %s, pictureArea %s, %dx%d", query, raw["filename"], raw["pictureArea"], info.Width, info.Height)
 		}

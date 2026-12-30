@@ -150,7 +150,7 @@ func TestWithOneRootTheStorageIsCalledDirectly(t *testing.T) {
 		{"v0/iframes.m3u8", 2, 2},
 		{"s2/seg-00001.vtt", 2, 1},
 		{"v0/seg-99999.m4s", 2, 2},
-		{"info", 6, 3},
+		{"info", 4, 2},
 		{"subs/vtt.vtt", 1, 1},
 		{"subs/vtt.ass", 4, 4},
 		{"subs/srt.vtt", 2, 2},
