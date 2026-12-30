@@ -367,12 +367,15 @@ func TestAPackagedMasterPairsCompanionsByTheirSourceTrack(t *testing.T) {
 // for an E-AC-3 client of a title with companions every rendition of its
 // one group — each with its NAME there, codec, language, channels, default,
 // group and rendition id, to pick it by — and audio_codec the one it starts
-// on; for any other client the stereo tracks exactly as before, without
-// those fields. A legacy manifest.json and a library package.json alike.
+// on; for any other client the stereo tracks, without group, each with the
+// folder its master names it by. A legacy manifest.json and a library
+// package.json alike.
 func TestPlayInfoListsTheCompanionsAClientIsServed(t *testing.T) {
 	stereoTracks := []map[string]any{
-		{"index": 0.0, "codec": "mp4a.40.2", "language": "eng", "name": "English", "title": "English", "default": true, "channels": 2.0},
-		{"index": 1.0, "codec": "mp4a.40.2", "language": "ger", "name": "German", "title": "German", "default": false, "channels": 2.0},
+		{"index": 0.0, "codec": "mp4a.40.2", "language": "eng", "name": "English", "title": "English", "default": true, "channels": 2.0,
+			"rendition": "a0"},
+		{"index": 1.0, "codec": "mp4a.40.2", "language": "ger", "name": "German", "title": "German", "default": false, "channels": 2.0,
+			"rendition": "a1"},
 	}
 	unionTracks := []map[string]any{
 		{"index": 0.0, "codec": "ec-3", "language": "eng", "name": "English 5.1", "title": "English 5.1", "default": true, "channels": 6.0,
@@ -473,7 +476,7 @@ func TestOnTheFlyFromAPackageServesItsCompanions(t *testing.T) {
 				t.Errorf("a client without E-AC-3:\n%s", body)
 			}
 			tracks, codec = infoAudio(t, ph, unionItem, "avc,aac")
-			if len(tracks) != 2 || tracks[0]["rendition"] != nil || codec != "aac" {
+			if len(tracks) != 2 || tracks[0]["group"] != nil || tracks[0]["rendition"] != "audio/0" || codec != "aac" {
 				t.Errorf("/play/info without E-AC-3: %v %s", tracks, codec)
 			}
 			waitProductions(t, h)

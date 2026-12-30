@@ -275,9 +275,10 @@ func TestAPackagedMasterServesANativePlayerEachGroup(t *testing.T) {
 			tracks, codec := infoAudio(t, ph, unionItem, "avc,hvc,aac,eac3,native")
 			want := []map[string]any{
 				{"index": 0.0, "codec": "mp4a.40.2", "language": "eng", "name": "English · Commentary", "title": "English · Commentary",
-					"default": false, "channels": 2.0},
+					"default": false, "channels": 2.0, "rendition": "a0"},
 				{"index": 1.0, "codec": "mp4a.40.2", "language": "eng", "name": "English", "title": "English", "default": true, "channels": 2.0,
-					"surround": map[string]any{"group": "audio-surround", "rendition": "a2", "codec": "ec-3", "channels": 6.0}},
+					"rendition": "a1",
+					"surround":  map[string]any{"group": "audio-surround", "rendition": "a2", "codec": "ec-3", "channels": 6.0}},
 			}
 			if !reflect.DeepEqual(tracks, want) || codec != "aac" {
 				t.Errorf("/play/info\n got %v %s\nwant %v aac", tracks, codec, want)
@@ -335,9 +336,11 @@ func TestOnTheFlyFromAPackageServesANativePlayerEachGroup(t *testing.T) {
 			}
 			tracks, codec := infoAudio(t, ph, unionItem, "avc,aac,eac3,native")
 			wantTracks := []map[string]any{
-				{"index": 0.0, "codec": "aac", "language": "eng", "name": "English · Commentary", "title": "English · Commentary", "channels": 2.0},
+				{"index": 0.0, "codec": "aac", "language": "eng", "name": "English · Commentary", "title": "English · Commentary", "channels": 2.0,
+					"rendition": "audio/0"},
 				{"index": 1.0, "codec": "aac", "language": "eng", "name": "English", "title": "English", "default": true, "channels": 2.0,
-					"surround": map[string]any{"group": "aud-surround", "rendition": "a2", "codec": "eac3", "channels": 6.0}},
+					"rendition": "audio/1",
+					"surround":  map[string]any{"group": "aud-surround", "rendition": "a2", "codec": "eac3", "channels": 6.0}},
 			}
 			if !reflect.DeepEqual(tracks, wantTracks) || codec != "aac" {
 				t.Errorf("/play/info\n got %v %s\nwant %v aac", tracks, codec, wantTracks)

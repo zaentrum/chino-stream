@@ -884,7 +884,18 @@ starts on and what it may pick:
   names); `audio_codec` is the codec of the one it starts on (`eac3`). A
   client picks a track by `name`, the master's `NAME` and unique in the
   group (hls.js: `setAudioOption({lang, name})`), or by `index`, its place
-  there. Any other client's list is as it always was.
+  there. Any other client's list is the stereo tracks, without `group`.
+- Each track of a title's `/play/info`, for any client, says `rendition`: the
+  folder the master for the same `caps` and `q` names it by, so that a client
+  which plays nothing can name a track without opening a master (which may
+  start a transcode). A package's stereo rendition is `a0`, for a `native`
+  client too; on the fly it is `audio/1`, in a stream copy `audiocopy1` for a
+  copied track, and where a 5.1 conversion is listed beside a stereo one, the
+  one under the track's own name (the stereo one; for a `native` client, the
+  one of the stereo group). It is left out where the master names no audio
+  (the muxed copy, `passthrough`), where a package's record can't be read (the
+  master is the package's then, the answer the original's) and on an extra's
+  stereo tracks.
 - A `native` client's list is the stereo tracks as always — the tracks its
   player lists, one per member, which the player plays from whichever
   group it picks. A track the 5.1 group plays by a companion carries

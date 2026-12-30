@@ -890,10 +890,15 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 		packagedError(w, away)
 		return
 	}
+	// Each audio track says the folder its master names it by, but where the
+	// master is the package's and its record can't be read: what is told then
+	// is the original, not what plays.
+	folders := true
 	if p != nil {
 		if packagedPlayableBy(mf, infoCaps) {
+			folders = mf != nil
 			if mf != nil {
-				writePackagedInfo(w, r, p, mf, infoCaps, r.URL.Query().Get("q"), answer.PictureArea, answer.OriginalLanguage)
+				writePackagedInfo(w, r, p, mf, infoCaps, r.URL.Query().Get("q"), answer.PictureArea, answer.OriginalLanguage, true)
 				return
 			}
 			// Manifest unreadable — fall through to the source-side probe
@@ -916,7 +921,7 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 	}
 	// No original to read: the package, transcoded on the fly.
 	fromPackage := func(src *source) {
-		planner.writePackageSourceInfo(w, r, src, infoCaps, area, original)
+		planner.writePackageSourceInfo(w, r, src, infoCaps, area, original, folders)
 	}
 	asset, err := h.Catalog.PrimaryAsset(r.Context(), itemID, bearerFrom(r))
 	if err != nil {
@@ -979,7 +984,11 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 		sourceError(w, plan.away)
 		return
 	}
-	planner.writeSourceInfo(w, filepath.Base(filepath.Clean(path)), &probe, plan.mode, plan.reason, nil, infoCaps.MaxVideoHeight(), highOriginal, area, original)
+	var named []string
+	if folders {
+		named = onTheFlyFolders(&probe, plan, infoCaps)
+	}
+	planner.writeSourceInfo(w, filepath.Base(filepath.Clean(path)), &probe, plan.mode, plan.reason, nil, named, infoCaps.MaxVideoHeight(), highOriginal, area, original)
 }
 
 // writePackageSourceInfo answers /play/info for the package src played on
@@ -987,7 +996,8 @@ func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
 // master it is served (planOnTheFly, the request's q), the package's title,
 // its audio tracks as that master serves them, and pictureArea of
 // katalog-api's area for the frame transcoded, the package's top rendition.
-func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Request, src *source, caps Caps, area *catalog.PictureArea, original string) {
+// With folders each track says the folder that master names it by.
+func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Request, src *source, caps Caps, area *catalog.PictureArea, original string, folders bool) {
 	plan := h.planOnTheFly(r.Context(), src, caps, r.URL.Query().Get("q"))
 	title := src.mf.Title
 	if title == "" && src.pkg.library() {
@@ -1009,13 +1019,42 @@ func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
-	h.writeSourceInfo(w, title, src.probe, plan.mode, plan.reason, audio, caps.MaxVideoHeight(), false, area, original)
+	// A union's tracks say their folder as they are (onTheFlyInfoTracks).
+	var named []string
+	if folders && onTheFlyUnion(src, caps) == nil {
+		named = onTheFlyFolders(src.probe, plan, caps)
+	}
+	h.writeSourceInfo(w, title, src.probe, plan.mode, plan.reason, audio, named, caps.MaxVideoHeight(), false, area, original)
+}
+
+// onTheFlyFolders are the folders the on-the-fly master of the plan names the
+// audio tracks of p by, for a client with caps, in the probe's order: the
+// transcode's audio/N, a stream copy's track under its own name - the copy
+// (audiocopyN), else audio/N, whatever 5.1 conversion is listed beside it
+// (copyRenditions, asked as for a live session, which lists none) - and, for
+// a native player, its stereo group's. nil for the muxed copy, whose master
+// names no audio.
+func onTheFlyFolders(p *Probe, plan onTheFlyPlan, caps Caps) []string {
+	var out []string
+	switch plan.mode {
+	case "transcode":
+		for _, t := range p.AudioTracks {
+			out = append(out, fmt.Sprintf("audio/%d", t.Index))
+		}
+	case "remux":
+		group, _ := copyRenditions(p, plan.ix, plan.audio, caps, true)
+		for _, c := range group {
+			out = append(out, c.rendition)
+		}
+	}
+	return out
 }
 
 // writeSourceInfo answers /play/info for an on-the-fly source: its file
 // name (a package's title), its probe, the mode and why. audio, when set,
 // lists the audio tracks the client is served instead of the probe's
-// (onTheFlyInfoTracks), audio_codec the one it starts on. maxHeight is the
+// (onTheFlyInfoTracks), audio_codec the one it starts on. folders are the
+// audio tracks' "rendition" (onTheFlyFolders), none when nil. maxHeight is the
 // client's HW decoder cap (?caps=), which the ladder's frames keep under.
 // The ladder is named for the live worker when LIVE_WORKER_MODE is on, as
 // the master sends a new session there (a worker not ready sends it to
@@ -1026,7 +1065,7 @@ func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Reque
 // is katalog-api's picture area (area) as fractions of the source's frame,
 // whose shape every rung keeps (infoPictureArea). original is the language
 // the title was made in: its audio tracks are marked (markOriginal).
-func (h *HLSHandler) writeSourceInfo(w http.ResponseWriter, filename string, probe *Probe, mode, reason string, audio []map[string]any, maxHeight int, highOriginal bool, area *catalog.PictureArea, original string) {
+func (h *HLSHandler) writeSourceInfo(w http.ResponseWriter, filename string, probe *Probe, mode, reason string, audio []map[string]any, folders []string, maxHeight int, highOriginal bool, area *catalog.PictureArea, original string) {
 	// Surface the available quality rungs so the client can render a
 	// picker, each named by the frame it encodes for this source and
 	// client (onTheFlyQualities), as its master names its variant.
@@ -1050,6 +1089,9 @@ func (h *HLSHandler) writeSourceInfo(w http.ResponseWriter, filename string, pro
 		audio = infoTracks(probe.AudioTracks, audioRenditionNames(probe.AudioTracks))
 	} else {
 		audioCodec = startCodec(audio)
+	}
+	for i, folder := range folders {
+		audio[i]["rendition"] = folder
 	}
 	markOriginal(audio, original)
 	info := map[string]any{

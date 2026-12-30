@@ -1609,7 +1609,9 @@ func recordTitle(path string) (string, int) {
 // katalog-api's picture area of the title (area) as fractions of that
 // rung's frame (infoPictureArea), where it says one of it. original is the
 // language the title was made in: its audio tracks are marked (markOriginal).
-func writePackagedInfo(w http.ResponseWriter, r *http.Request, p *pkgDir, mf *pkgmanifest.Manifest, caps Caps, q string, area *catalog.PictureArea, original string) {
+// With folders each stereo track says the folder that master names it by
+// (addFolders); the tracks of a union say theirs either way.
+func writePackagedInfo(w http.ResponseWriter, r *http.Request, p *pkgDir, mf *pkgmanifest.Manifest, caps Caps, q string, area *catalog.PictureArea, original string, folders bool) {
 	video := firstWithin(mf, caps)
 	var qualities []map[string]any
 	audioTracks, audioCodec := packagedAudioTracks(mf.Renditions.Audio), "aac"
@@ -1628,8 +1630,13 @@ func writePackagedInfo(w http.ResponseWriter, r *http.Request, p *pkgDir, mf *pk
 		qualities = packagedQualities(master, caps, originalRungs(mf))
 		if tracks := unionAudioTracks(served.body, master, mf); tracks != nil {
 			audioTracks, audioCodec = tracks, startCodec(tracks)
-		} else if caps.Native {
-			addSurroundHints(audioTracks, served.body, mf)
+		} else {
+			if caps.Native {
+				addSurroundHints(audioTracks, served.body, mf)
+			}
+			if folders {
+				addFolders(audioTracks, served.body, mf)
+			}
 		}
 	}
 	markOriginal(audioTracks, original)
@@ -1817,6 +1824,25 @@ func addSurroundHints(tracks []map[string]any, served string, mf *pkgmanifest.Ma
 				channels = p.channels
 			}
 			tracks[i]["surround"] = map[string]any{"group": p.group, "rendition": p.rend, "codec": c.Codec, "channels": channels}
+		}
+	}
+}
+
+// addFolders says of each of a package's stereo tracks (packagedAudioTracks)
+// "rendition", the folder the served master's stereo group names it by; a
+// track that group does not list says none.
+func addFolders(tracks []map[string]any, served string, mf *pkgmanifest.Manifest) {
+	m := parseMaster(served)
+	stereo := firstAudioGroup(m)
+	listed := map[string]bool{}
+	for _, md := range m.media {
+		if md.typ == "AUDIO" && md.group == stereo {
+			listed[md.rend] = true
+		}
+	}
+	for i, a := range mf.Renditions.Audio {
+		if i < len(tracks) && listed[renditionID(a)] {
+			tracks[i]["rendition"] = renditionID(a)
 		}
 	}
 }
