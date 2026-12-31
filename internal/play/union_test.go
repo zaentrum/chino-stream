@@ -372,17 +372,17 @@ func TestAPackagedMasterPairsCompanionsByTheirSourceTrack(t *testing.T) {
 // package.json alike.
 func TestPlayInfoListsTheCompanionsAClientIsServed(t *testing.T) {
 	stereoTracks := []map[string]any{
-		{"index": 0.0, "codec": "mp4a.40.2", "language": "eng", "name": "English", "title": "English", "default": true, "channels": 2.0,
+		{"commentary": false, "described": false, "index": 0.0, "codec": "mp4a.40.2", "language": "eng", "name": "English", "title": "English", "default": true, "channels": 2.0,
 			"rendition": "a0"},
-		{"index": 1.0, "codec": "mp4a.40.2", "language": "ger", "name": "German", "title": "German", "default": false, "channels": 2.0,
+		{"commentary": false, "described": false, "index": 1.0, "codec": "mp4a.40.2", "language": "ger", "name": "German", "title": "German", "default": false, "channels": 2.0,
 			"rendition": "a1"},
 	}
 	unionTracks := []map[string]any{
-		{"index": 0.0, "codec": "ec-3", "language": "eng", "name": "English 5.1", "title": "English 5.1", "default": true, "channels": 6.0,
+		{"commentary": false, "described": false, "index": 0.0, "codec": "ec-3", "language": "eng", "name": "English 5.1", "title": "English 5.1", "default": true, "channels": 6.0,
 			"group": "audio-surround", "rendition": "a2"},
-		{"index": 1.0, "codec": "mp4a.40.2", "language": "eng", "name": "English", "title": "English", "default": false, "channels": 2.0,
+		{"commentary": false, "described": false, "index": 1.0, "codec": "mp4a.40.2", "language": "eng", "name": "English", "title": "English", "default": false, "channels": 2.0,
 			"group": "audio-surround", "rendition": "a0"},
-		{"index": 2.0, "codec": "mp4a.40.2", "language": "ger", "name": "German", "title": "German", "default": false, "channels": 2.0,
+		{"commentary": false, "described": false, "index": 2.0, "codec": "mp4a.40.2", "language": "ger", "name": "German", "title": "German", "default": false, "channels": 2.0,
 			"group": "audio-surround", "rendition": "a1"},
 	}
 	check := func(t *testing.T, ph *Handler, item string) {
@@ -456,11 +456,11 @@ func TestOnTheFlyFromAPackageServesItsCompanions(t *testing.T) {
 			}
 			tracks, codec := infoAudio(t, ph, unionItem, "avc,aac,eac3")
 			wantTracks := []map[string]any{
-				{"index": 0.0, "codec": "aac", "language": "eng", "name": "English · Commentary", "title": "English · Commentary", "channels": 2.0,
+				{"commentary": true, "described": false, "index": 0.0, "codec": "aac", "language": "eng", "name": "English · Commentary", "title": "English · Commentary", "channels": 2.0,
 					"group": "aud", "rendition": "audio/0"},
-				{"index": 1.0, "codec": "eac3", "language": "eng", "name": "English 5.1", "title": "English 5.1", "channels": 6.0,
+				{"commentary": false, "described": false, "index": 1.0, "codec": "eac3", "language": "eng", "name": "English 5.1", "title": "English 5.1", "channels": 6.0,
 					"group": "aud", "rendition": "a2", "default": true},
-				{"index": 2.0, "codec": "aac", "language": "eng", "name": "English", "title": "English", "channels": 2.0,
+				{"commentary": false, "described": false, "index": 2.0, "codec": "aac", "language": "eng", "name": "English", "title": "English", "channels": 2.0,
 					"group": "aud", "rendition": "audio/1"},
 			}
 			if !reflect.DeepEqual(tracks, wantTracks) || codec != "eac3" {

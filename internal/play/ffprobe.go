@@ -232,9 +232,10 @@ type TrackInfo struct {
 	// Profile is ffprobe's profile of an audio stream ("LC", "HE-AAC",
 	// "Dolby Digital Plus + Dolby Atmos"), "" when it names none.
 	Profile string `json:"-"`
-	// Aside is an audio track that is a commentary or an audio
-	// description (markOriginal).
-	Aside bool `json:"-"`
+	// Commentary and Described are an audio track that is a commentary and
+	// one that is an audio description.
+	Commentary bool `json:"-"`
+	Described  bool `json:"-"`
 }
 
 type Probe struct {
@@ -516,17 +517,18 @@ func RunFFprobe(ctx context.Context, ffprobeBin, path string) (Probe, error) {
 				p.AudioCodec = s.CodecName
 				p.AudioProfile = s.Profile
 			}
+			commentary, described := kindByName(s.Tags.Title)
 			p.AudioTracks = append(p.AudioTracks, TrackInfo{
-				Index:    audioIdx,
-				Codec:    s.CodecName,
-				Language: normalizeLang(s.Tags.Language),
-				Title:    s.Tags.Title,
-				Default:  s.Disposition.Default == 1,
-				Forced:   s.Disposition.Forced == 1,
-				Channels: s.Channels,
-				Profile:  s.Profile,
-				Aside: s.Disposition.Comment == 1 || s.Disposition.VisualImpaired == 1 ||
-					s.Disposition.Descriptions == 1 || asideByName(s.Tags.Title),
+				Index:      audioIdx,
+				Codec:      s.CodecName,
+				Language:   normalizeLang(s.Tags.Language),
+				Title:      s.Tags.Title,
+				Default:    s.Disposition.Default == 1,
+				Forced:     s.Disposition.Forced == 1,
+				Channels:   s.Channels,
+				Profile:    s.Profile,
+				Commentary: s.Disposition.Comment == 1 || commentary,
+				Described:  s.Disposition.VisualImpaired == 1 || s.Disposition.Descriptions == 1 || described,
 			})
 			audioIdx++
 		case "subtitle":

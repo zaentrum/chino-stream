@@ -132,8 +132,9 @@ func packageProbe(mf *pkgmanifest.Manifest) Probe {
 		if i == 0 {
 			p.AudioCodec = "aac"
 		}
+		commentary, described := renditionKind(a)
 		p.AudioTracks = append(p.AudioTracks, TrackInfo{Index: i, Codec: "aac", Language: normalizeLang(a.Language),
-			Title: a.Title, Default: a.Default, Channels: a.Channels, Aside: asideRendition(a)})
+			Title: a.Title, Default: a.Default, Channels: a.Channels, Commentary: commentary, Described: described})
 	}
 	for _, s := range mf.Subtitles {
 		n, ok := subtitleOrdinal(s)
@@ -321,8 +322,8 @@ type audioChoice struct {
 	channels  int
 	bitrate   int // bit/s
 	isDefault bool
-	// aside is a commentary or an audio description (markOriginal).
-	aside bool
+	// commentary and described are a commentary and an audio description.
+	commentary, described bool
 }
 
 // companion says whether c is a package's 5.1 companion, served as
@@ -392,7 +393,8 @@ func companionChoice(c pkgmanifest.AudioRendition, isDefault bool) audioChoice {
 	}
 	ch := audioChoice{uri: renditionID(c) + "/playlist.m3u8", rendition: renditionID(c), name: name,
 		language: normalizeLang(c.Language), tag: trackTag(normalizeLang(c.Language), c.Title), codec: c.Codec,
-		channels: c.Channels, bitrate: c.BitrateBps, isDefault: isDefault, aside: asideRendition(c)}
+		channels: c.Channels, bitrate: c.BitrateBps, isDefault: isDefault}
+	ch.commentary, ch.described = renditionKind(c)
 	if ch.channels == 0 {
 		ch.channels = 6
 	}
@@ -410,7 +412,7 @@ func stereoChoice(t TrackInfo, name string, isDefault bool) audioChoice {
 	}
 	return audioChoice{uri: fmt.Sprintf("audio/%d/index.m3u8", t.Index), rendition: fmt.Sprintf("audio/%d", t.Index),
 		name: name, language: lang, tag: trackTag(lang, t.Title), codec: "mp4a.40.2", channels: 2, bitrate: windowAudioBitrateBps,
-		isDefault: isDefault, aside: t.Aside}
+		isDefault: isDefault, commentary: t.Commentary, described: t.Described}
 }
 
 // uniqueChoiceNames makes the names of choices unique (uniqueNames).
@@ -510,8 +512,8 @@ func unionDefault(choices []audioChoice) *audioChoice {
 // onTheFlyInfoTracks are /play/info's audio_tracks for an onTheFlyUnion
 // list, in its order: index (its place), codec, language (with the script
 // and the region its title names: trackTag), name and title (its NAME in the
-// master), default (only when it is), channels, and group and rendition,
-// which a client may pick it by.
+// master), default (only when it is), channels, commentary, described, and
+// group and rendition, which a client may pick it by.
 func onTheFlyInfoTracks(choices []audioChoice) []map[string]any {
 	out := make([]map[string]any, 0, len(choices))
 	for i, c := range choices {
@@ -520,12 +522,10 @@ func onTheFlyInfoTracks(choices []audioChoice) []map[string]any {
 			language = c.language
 		}
 		e := map[string]any{"index": i, "codec": codecName(c.codec), "language": language, "name": c.name, "title": c.name,
-			"channels": c.channels, "group": onTheFlyAudioGroup, "rendition": c.rendition}
+			"channels": c.channels, "group": onTheFlyAudioGroup, "rendition": c.rendition,
+			"commentary": c.commentary, "described": c.described}
 		if c.isDefault {
 			e["default"] = true
-		}
-		if c.aside {
-			e[asideKey] = true
 		}
 		out = append(out, e)
 	}

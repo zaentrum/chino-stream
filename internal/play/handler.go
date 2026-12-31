@@ -1008,7 +1008,7 @@ func (h *HLSHandler) writePackageSourceInfo(w http.ResponseWriter, r *http.Reque
 	if union := onTheFlyUnion(src, caps); union != nil {
 		audio = onTheFlyInfoTracks(union)
 	} else if mirror := onTheFlyMirror(src, caps); mirror != nil {
-		audio = infoTracks(src.probe.AudioTracks, audioRenditionNames(src.probe.AudioTracks))
+		audio = infoAudioTracks(src.probe.AudioTracks)
 		for i, c := range mirror {
 			if i < len(audio) && c.companion() {
 				audio[i]["surround"] = map[string]any{"group": onTheFlySurroundGroup, "rendition": c.rendition,
@@ -1083,7 +1083,7 @@ func (h *HLSHandler) writeSourceInfo(w http.ResponseWriter, probe *Probe, mode, 
 	}
 	audioCodec := probe.AudioCodec
 	if audio == nil {
-		audio = infoTracks(probe.AudioTracks, audioRenditionNames(probe.AudioTracks))
+		audio = infoAudioTracks(probe.AudioTracks)
 	} else {
 		audioCodec = startCodec(audio)
 	}
@@ -1130,13 +1130,21 @@ func infoTracks(tracks []TrackInfo, names []string) []map[string]any {
 		if t.Forced {
 			e["forced"] = true
 		}
-		if t.Aside {
-			e[asideKey] = true
-		}
 		if t.Channels != 0 {
 			e["channels"] = t.Channels
 		}
 		out = append(out, e)
+	}
+	return out
+}
+
+// infoAudioTracks are a source's audio tracks as /play/info lists them:
+// infoTracks, each saying whether it is a commentary and whether it is
+// described.
+func infoAudioTracks(tracks []TrackInfo) []map[string]any {
+	out := infoTracks(tracks, audioRenditionNames(tracks))
+	for i, t := range tracks {
+		out[i]["commentary"], out[i]["described"] = t.Commentary, t.Described
 	}
 	return out
 }
