@@ -314,8 +314,9 @@ its status and one line, and the cause, with what was asked, goes to the log:
 | `invalid token` | 401: a bearer that does not verify, also where the keys cannot be fetched |
 
 Other refusals say in fixed words what was wrong with the request or the file.
-The playlists and segments made on the fly answer 404 `source unavailable` also
-where katalog-api could not be asked.
+The playlists and segments made on the fly answer 502 `try-again` where
+katalog-api could not be asked and there is nothing to play without it; 404 is
+for what it does not have.
 
 ## A storage that is away
 

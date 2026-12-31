@@ -232,9 +232,9 @@ log: catalog: original of f0000000-0000-4000-8000-000000000004: katalog-api {kat
 log: resolve f0000000-0000-4000-8000-000000000004: katalog-api {katalog}/api/v1/items/f0000000-0000-4000-8000-000000000004/playback: 500 boom
 log: resolve f0000000-0000-4000-8000-000000000004: katalog-api {katalog}/api/v1/items/f0000000-0000-4000-8000-000000000004/playback: 500 boom
 == /api/play/f0000000-0000-4000-8000-000000000004/master.m3u8?caps=avc,aac
-404
+502
 Content-Type: text/plain; charset=utf-8
-source unavailable
+try-again
 log:  — on the fly
 log: resolve f0000000-0000-4000-8000-000000000004: katalog-api {katalog}/api/v1/items/f0000000-0000-4000-8000-000000000004/playback: 500 boom
 log: source: katalog-api {katalog}/api/v1/items/f0000000-0000-4000-8000-000000000004/asset: 500 boom

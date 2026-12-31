@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zaentrum/chino-stream/internal/catalog"
 	"github.com/zaentrum/chino-stream/internal/pkgmanifest"
 )
 
@@ -78,17 +79,21 @@ var errNotPlayable = errors.New("not playable: the original was retired and its 
 // notPlayable when katalog-api names a package none of whose folders can be
 // read (missing, not complete, its record broken). away is set when it was
 // not heard (unheard), or when a named folder could not be read
-// (unreadFolder): then neither is known.
-func packageSource(ctx context.Context, packages *Resolver, itemID, pin string) (src *source, notPlayable bool, away error) {
+// (unreadFolder): then neither is known. notAsked is set when katalog-api
+// could not say whether the item has one.
+func packageSource(ctx context.Context, packages *Resolver, itemID, pin string) (src *source, notPlayable bool, away, notAsked error) {
 	p, mf, a, err := packages.itemPackageManifest(ctx, itemID, pin)
 	if unheard(err) != nil || unread(err) {
-		return nil, false, err
+		return nil, false, err, nil
 	}
 	if p != nil && mf != nil && len(mf.Renditions.Video) > 0 {
 		probe := packageProbe(mf)
-		return &source{key: sourceKey(itemID, p), pkg: p, mf: mf, probe: &probe}, false, nil
+		return &source{key: sourceKey(itemID, p), pkg: p, mf: mf, probe: &probe}, false, nil, nil
 	}
-	return nil, err == nil && (p != nil || hasPackage(a)), nil
+	if err != nil && !errors.Is(err, catalog.ErrNotFound) {
+		return nil, false, nil, err
+	}
+	return nil, err == nil && (p != nil || hasPackage(a)), nil, nil
 }
 
 // sourceKey is the transcode cache's key of the package p of id: another
