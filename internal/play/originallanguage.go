@@ -14,15 +14,14 @@ import (
 // markOriginal sets "original": true on the plain tracks of /play/info's
 // audio_tracks that are in the language original, every one of them; where
 // none of that language is plain, on its commentaries and described tracks
-// (asideKey, which it takes off every track). A title whose original language
+// (their "commentary" and "described"). A title whose original language
 // is not known, or names none (und; zxx, without dialogue), marks nothing,
 // and so does a track of no known language.
 func markOriginal(tracks []map[string]any, original string) {
 	made := spokenLanguage(original)
 	var plain, aside []map[string]any
 	for _, t := range tracks {
-		isAside := t[asideKey] == true
-		delete(t, asideKey)
+		isAside := t["commentary"] == true || t["described"] == true
 		if language, _ := t["language"].(string); made == "" || spokenLanguage(language) != made {
 			continue
 		}
@@ -40,24 +39,22 @@ func markOriginal(tracks []map[string]any, original string) {
 	}
 }
 
-// asideKey marks, in a track of audio_tracks as it is made and until
-// markOriginal, a commentary or an audio description. No answer has it.
-const asideKey = "aside"
-
-// asideRendition reports a package's audio rendition that is a commentary or
-// an audio description: by what the package keeps of the file's flags (a
-// record's purpose, a manifest's commentary and visualImpaired), else by its
-// source's title or its name (asideByName).
-func asideRendition(a pkgmanifest.AudioRendition) bool {
-	return a.Commentary || a.VisualImpaired || a.Purpose == "commentary" || a.Purpose == "description" ||
-		asideByName(a.Title) || asideByName(a.Name)
+// renditionKind reports whether a package's audio rendition is a commentary
+// and whether it is an audio description: by what the package keeps of the
+// file's flags (a record's purpose, a manifest's commentary and
+// visualImpaired), else by its source's title or its name (kindByName).
+func renditionKind(a pkgmanifest.AudioRendition) (commentary, described bool) {
+	titleCommentary, titleDescribed := kindByName(a.Title)
+	nameCommentary, nameDescribed := kindByName(a.Name)
+	return a.Commentary || a.Purpose == "commentary" || titleCommentary || nameCommentary,
+		a.VisualImpaired || a.Purpose == "description" || titleDescribed || nameDescribed
 }
 
-// asideByName reports a track whose name says it is a commentary or an audio
-// description, by the words the packager reads a title with (libv2_records'
-// audio_purpose): "No commentary" is no commentary.
-func asideByName(name string) bool {
-	return commentaryWords.MatchString(noCommentary.ReplaceAllString(name, " ")) || descriptionWords.MatchString(name)
+// kindByName reports whether a track's name says it is a commentary, and
+// whether it says it is an audio description, as the packager reads a title
+// (libv2_records' audio_purpose): "No commentary" is no commentary.
+func kindByName(name string) (commentary, described bool) {
+	return commentaryWords.MatchString(noCommentary.ReplaceAllString(name, " ")), descriptionWords.MatchString(name)
 }
 
 const commentaryWord = `(?:commentary|kommentar|commentaire|comentario|commento|commentaar)`

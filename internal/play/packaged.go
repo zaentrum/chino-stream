@@ -1692,9 +1692,7 @@ func packagedAudioTracks(renditions []pkgmanifest.AudioRendition) []map[string]a
 			"default":  a.Default,
 			"channels": a.Channels, // always 2 in packaged mode
 		}
-		if asideRendition(a) {
-			e[asideKey] = true
-		}
+		e["commentary"], e["described"] = renditionKind(a)
 		out = append(out, e)
 	}
 	return out
@@ -1757,9 +1755,7 @@ func unionAudioTracks(served, packaged string, mf *pkgmanifest.Manifest) []map[s
 			"group":     group,
 			"rendition": md.rend,
 		}
-		if asideRendition(a) {
-			e[asideKey] = true
-		}
+		e["commentary"], e["described"] = renditionKind(a)
 		out = append(out, e)
 	}
 	return out

@@ -894,6 +894,11 @@ starts on and what it may pick:
   commentary" is plain). It is absent on every other track, on all of them when
   the original language is not known or the title has no dialogue, and on an
   extra's. In every mode, for packaged and on-the-fly tracks alike.
+- Each audio track says `commentary` and `described`, both `true` or `false`:
+  whether it is a commentary and whether it is an audio description, told as
+  for `original` above, so that a client can find a picked track again by its
+  language and kind. In every mode, extras' too. A subtitle track says neither
+  of these two.
 - `audio_tracks` lists the stereo tracks; `subtitle_tracks` the sidecars,
   each WebVTT one with its HLS rendition dir (`hls`) when it has one: the
   source's own tracks, then the subtitle files from next to it
