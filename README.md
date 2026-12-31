@@ -316,7 +316,8 @@ its status and one line, and the cause, with what was asked, goes to the log:
 Other refusals say in fixed words what was wrong with the request or the file.
 The playlists and segments made on the fly, `/info` and the embedded subtitles
 answer 502 `try-again` where katalog-api could not be asked for a title's
-package and there is no original to read; 404 is for what it does not have.
+package and it has no original (none, retired, gone from the storage); 404 is
+for what it does not have.
 The playlists and segments answer so too where it could not be asked for the
 original and there is no package to play.
 
