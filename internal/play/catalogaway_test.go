@@ -86,3 +86,18 @@ func TestIssue37OnTheFlyACatalogThatCannotBeAskedIsTryAgain(t *testing.T) {
 		}
 	}
 }
+
+// An original that cannot be asked for does not stop a package that plays: the
+// title plays on the fly from it (#37).
+func TestIssue37APackagePlaysWhereTheOriginalCannotBeAsked(t *testing.T) {
+	l := stageLibrary(t)
+	katalog := answeringKatalog(t, http.StatusInternalServerError, "", http.StatusInternalServerError)
+	h := ownHLS(t, &HLSHandler{Catalog: katalog, Packages: l.packages,
+		FFmpegBin: windowFFmpeg(t, t.TempDir(), 0, 4, ""), TranscodePreset: "veryfast"})
+	for _, route := range []string{"master.m3u8", "high/index.m3u8"} {
+		w := get(h, "/api/play/"+libItem+"/"+route+"?caps=avc,aac")
+		if w.Code != http.StatusOK || !strings.HasPrefix(w.Body.String(), "#EXTM3U") {
+			t.Errorf("%s: %d %q, want the playlist", route, w.Code, w.Body)
+		}
+	}
+}
