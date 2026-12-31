@@ -81,7 +81,7 @@ func (u unasked) Unwrap() error { return u.error }
 // The answer names no file: err, which may, goes to the log.
 func sourceError(w http.ResponseWriter, err error) {
 	log.Printf("source: %v", err)
-	var away unasked
+	var notAsked unasked
 	switch {
 	case errors.Is(err, storage.ErrAway):
 		storageAway(w)
@@ -95,7 +95,7 @@ func sourceError(w http.ResponseWriter, err error) {
 		http.Error(w, errExtraNotFound.Error(), http.StatusNotFound)
 	case errors.Is(err, errOutsideRoots):
 		http.Error(w, outsideRootsAnswer, http.StatusNotFound)
-	case errors.As(err, &away):
+	case errors.As(err, &notAsked):
 		http.Error(w, codeTryAgain, http.StatusBadGateway)
 	default:
 		http.Error(w, "source unavailable", http.StatusNotFound)
