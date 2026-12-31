@@ -314,9 +314,11 @@ its status and one line, and the cause, with what was asked, goes to the log:
 | `invalid token` | 401: a bearer that does not verify, also where the keys cannot be fetched |
 
 Other refusals say in fixed words what was wrong with the request or the file.
-The playlists and segments made on the fly answer 502 `try-again` where
-katalog-api could not be asked and there is nothing to play without it; 404 is
-for what it does not have.
+The playlists and segments made on the fly, `/info` and the embedded subtitles
+answer 502 `try-again` where katalog-api could not be asked for a title's
+package and there is no original to read; 404 is for what it does not have.
+The playlists and segments answer so too where it could not be asked for the
+original and there is no package to play.
 
 ## A storage that is away
 
