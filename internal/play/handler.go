@@ -782,7 +782,7 @@ func extractSubtitle(ctx context.Context, ffmpegBin, src string, idx, startSec i
 // read. false when the item has no package either: the caller answers as it
 // did.
 func (h *Handler) noOriginal(w http.ResponseWriter, r *http.Request, itemID string, serve func(*source)) bool {
-	src, notPlayable, away := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
+	src, notPlayable, away, _ := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
 	switch {
 	case src != nil:
 		serve(src)
@@ -807,7 +807,7 @@ func (h *Handler) unreadableOriginal(w http.ResponseWriter, r *http.Request, ite
 		return
 	}
 	if storageError(err) {
-		src, _, away := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
+		src, _, away, _ := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
 		if src != nil {
 			serve(src)
 			return
@@ -831,7 +831,7 @@ func (h *Handler) unreadableOriginal(w http.ResponseWriter, r *http.Request, ite
 // MEDIA_ROOT - the original is not retired, so errNotPlayable would not be
 // true of it.
 func (h *Handler) outsideRoots(w http.ResponseWriter, r *http.Request, itemID, path, roots string, serve func(*source)) {
-	src, _, away := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
+	src, _, away, _ := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
 	if src != nil {
 		outsideWarnings.outside(itemID, path, roots)
 		serve(src)

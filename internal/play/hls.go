@@ -261,11 +261,14 @@ const probeCacheTTL = 5 * time.Minute
 // cached per path and mtime) — or, when there is no original to read (none,
 // retired, gone from the storage, outside MediaRoot), its package, the
 // version pin selects (packageSource). errNotPlayable when katalog-api names
-// a package that cannot be read and there is no original. An original outside
-// MediaRoot is never opened, and with no package to play its error says so.
+// a package that cannot be read and there is no original; unasked when there
+// is no source to play and katalog-api could not be asked for the original or
+// the package. An original outside MediaRoot is never opened, and with no
+// package to play its error says so.
 func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin string) (*source, error) {
 	asset, err := h.Catalog.PrimaryAsset(ctx, itemID, bearer)
 	path, outside := asset.Path, false
+	assetUnasked := err != nil && !errors.Is(err, catalog.ErrNotFound)
 	if err == nil {
 		clean, ok, statErr := originalUnder(h.MediaRoot, path, asset.File)
 		var st os.FileInfo
@@ -304,7 +307,7 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 		}
 	}
 	// No original to read: the package.
-	src, notPlayable, away := packageSource(ctx, h.Packages, itemID, pin)
+	src, notPlayable, away, notAsked := packageSource(ctx, h.Packages, itemID, pin)
 	switch {
 	case src != nil:
 		if outside {
@@ -313,6 +316,10 @@ func (h *HLSHandler) resolveSource(ctx context.Context, itemID, bearer, pin stri
 		return src, nil
 	case away != nil && !(unread(away) && errors.Is(err, errStorageRead)):
 		return nil, away
+	case assetUnasked:
+		return nil, unasked{err}
+	case notAsked != nil && !outside && !errors.Is(err, errStorageRead):
+		return nil, unasked{notAsked}
 	case notPlayable && !outside && !errors.Is(err, errStorageRead):
 		return nil, errNotPlayable
 	}
@@ -345,6 +352,9 @@ var errExtraNotFound = errors.New("extra not found")
 func (h *HLSHandler) extraSource(ctx context.Context, itemID, extraID string) (*source, error) {
 	p, err := h.extraPackage(ctx, itemID, extraID, false)
 	if err != nil {
+		if unheard(err) == nil && !unread(err) {
+			err = unasked{err}
+		}
 		return nil, err
 	}
 	if p == nil {
