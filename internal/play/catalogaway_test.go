@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/zaentrum/chino-stream/internal/catalog"
 )
 
@@ -80,6 +82,42 @@ func TestIssue37OnTheFlyACatalogThatCannotBeAskedIsTryAgain(t *testing.T) {
 				continue
 			}
 			w := get(h, "/api/play/i1"+c.under+route)
+			if w.Code != c.status || w.Body.String() != c.body {
+				t.Errorf("%s, %s: %d %q, want %d %q", c.name, route, w.Code, w.Body, c.status, c.body)
+			}
+		}
+	}
+}
+
+// /info and the embedded subtitles answer a title with no original to read
+// try-again while katalog-api cannot say whether it has a package; 404 stays for
+// a title that has neither (#39).
+func TestIssue39InfoAndSubtitlesAreTryAgainWhereThePackageCannotBeAsked(t *testing.T) {
+	const down, none, ok = http.StatusInternalServerError, http.StatusNotFound, http.StatusOK
+	root := t.TempDir()
+	gone := filepath.Join(root, "gone.mkv")
+	for _, c := range []struct {
+		name            string
+		asset, playback int
+		status          int
+		body            string
+	}{
+		{"no original, the package cannot be asked", none, down, 502, "try-again\n"},
+		{"the original gone, the package cannot be asked", ok, down, 502, "try-again\n"},
+		{"no original, no package", none, ok, 404, "not-found\n"},
+		{"a title the catalog does not have", none, none, 404, "not-found\n"},
+		{"the original gone, no package", ok, ok, 404, "file missing on filesystem\n"},
+		{"the original gone, a title the catalog has no playback of", ok, none, 404, "file missing on filesystem\n"},
+	} {
+		katalog := answeringKatalog(t, c.asset, gone, c.playback)
+		packages := NewResolver(katalog)
+		h := ownPlay(t, &Handler{Catalog: katalog, Packages: packages, MediaRoot: root})
+		router := chi.NewRouter()
+		router.Get("/api/play/{itemId}/info", h.Info)
+		router.Get("/api/play/{itemId}/subtitles/{streamIndex}.vtt", h.EmbeddedSubtitle)
+		for _, route := range []string{"/info", "/subtitles/0.vtt"} {
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/play/i1"+route, nil))
 			if w.Code != c.status || w.Body.String() != c.body {
 				t.Errorf("%s, %s: %d %q, want %d %q", c.name, route, w.Code, w.Body, c.status, c.body)
 			}

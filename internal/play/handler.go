@@ -779,15 +779,17 @@ func extractSubtitle(ctx context.Context, ffmpegBin, src string, idx, startSec i
 // noOriginal answers a request for the item itemID that has no original to
 // read (none, retired, gone from the storage) from its package: serve serves
 // it. 404 errNotPlayable when katalog-api names a package that cannot be
-// read. false when the item has no package either: the caller answers as it
-// did.
+// read, 502 try-again when it could not say whether there is one (sourceError).
+// false when the item has no package either: the caller answers as it did.
 func (h *Handler) noOriginal(w http.ResponseWriter, r *http.Request, itemID string, serve func(*source)) bool {
-	src, notPlayable, away, _ := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
+	src, notPlayable, away, notAsked := packageSource(r.Context(), h.Packages, itemID, r.URL.Query().Get("v"))
 	switch {
 	case src != nil:
 		serve(src)
 	case away != nil:
 		sourceError(w, away)
+	case notAsked != nil:
+		sourceError(w, unasked{notAsked})
 	case notPlayable:
 		http.Error(w, errNotPlayable.Error(), http.StatusNotFound)
 	default:
